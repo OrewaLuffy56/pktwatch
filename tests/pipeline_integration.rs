@@ -1,0 +1,2057 @@
+mod synthetic_pcap;
+
+use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossbeam_channel::bounded;
+use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
+use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionBlock;
+use pcap_file::pcapng::{Block, PcapNgWriter};
+use pcap_file::DataLink;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use tempfile::TempDir;
+
+use pktwatch::attribution::{L4Proto as AttrL4Proto, ProcessAttributor, ProcessInfo};
+use pktwatch::capture::offline::OfflinePcapSource;
+use pktwatch::capture::ring_buffer::RingBuffer;
+use pktwatch::capture::{
+    spawn_capture_thread, BackpressurePolicy, CaptureStats, LinkType, PacketSource, RawPacket,
+};
+use pktwatch::config::{Config, DisplayFilter, Severity};
+use pktwatch::decode::analyzer::AppEvent;
+use pktwatch::decode::dns::{parse_dns_message, DnsRdata};
+use pktwatch::decode::http::{AuthScheme, HttpKind};
+use pktwatch::decode::pqc::{
+    PqcAuditStatus, GROUP_X25519_KYBER768_DRAFT00, GROUP_X25519_MLKEM768,
+};
+use pktwatch::decode::tcp_reassembly::{FlowKey, ReassemblerConfig, TcpReassembler};
+use pktwatch::decode::tls::HELLO_RETRY_REQUEST_RANDOM;
+use pktwatch::decode::{dissect_packet, L4Proto, NetworkInfo, TcpFlags, TcpMeta, TransportInfo};
+use pktwatch::storage::sqlite::SqliteSink;
+use pktwatch::storage::{AlertRecord, SinkCommand, StorageDispatcher, StorageWriterConfig};
+use pktwatch::ui::{views::render, AppState, Tab, UiSnapshot};
+use pktwatch::{
+    replay_pcap_summary, replay_pcap_with_protocol_analysis, run_full_replay,
+    run_full_source_pipeline_with_ui, FullAnalysisOptions,
+};
+use sha2::{Digest, Sha256};
+use synthetic_pcap::{
+    build_arp_payload, build_dns_a_response, build_dns_query, build_ethernet_frame,
+    build_ipv4_packet, build_ipv6_packet, build_sll2_frame, build_sll_frame, build_tcp_segment,
+    build_tls_client_hello_record, build_tls_server_hello_record, build_udp_datagram,
+    build_vlan_ethernet_frame, write_pcap_file, ClientHelloSpec, TcpOpts, TlsExtSpec,
+};
+
+#[test]
+fn ring_buffer_evicts_by_age_and_bytes() {
+    // 1. Time eviction: 10s window
+    let mut rb = RingBuffer::new(10_000_000_000, 1024 * 1024);
+    for i in 0..5i64 {
+        assert!(rb.push(RawPacket {
+            index: i as u64,
+            timestamp_ns: i * 5_000_000_000,
+            link_type: LinkType::Ethernet,
+            orig_len: 100,
+            data: vec![0xAA; 100],
+        }));
+    }
+    // newest = 20s, max_age = 10s -> keeps ts in [10s, 15s, 20s] = 3 packets
+    assert_eq!(rb.len(), 3);
+    assert_eq!(rb.current_bytes(), 300);
+
+    // 2. Byte eviction: max 250 bytes
+    let mut rb_bytes = RingBuffer::new(60_000_000_000, 250);
+    for i in 0..4u64 {
+        assert!(rb_bytes.push(RawPacket {
+            index: i,
+            timestamp_ns: (i as i64) * 1_000_000_000,
+            link_type: LinkType::Ethernet,
+            orig_len: 100,
+            data: vec![0xBB; 100],
+        }));
+    }
+    assert_eq!(rb_bytes.len(), 2);
+    assert_eq!(rb_bytes.current_bytes(), 200);
+
+    // 3. Oversized single packet rejected safely
+    assert!(!rb_bytes.push(RawPacket {
+        index: 99,
+        timestamp_ns: 5_000_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: 300,
+        data: vec![0xCC; 300],
+    }));
+    assert_eq!(rb_bytes.len(), 2);
+    assert_eq!(rb_bytes.current_bytes(), 200);
+}
+
+#[test]
+fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
+    let src_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let dst_mac = [0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB];
+    let src_v4 = Ipv4Addr::new(10, 0, 0, 2);
+    let dst_v4 = Ipv4Addr::new(93, 184, 216, 34);
+
+    let tcp = build_tcp_segment(
+        TcpOpts {
+            src_port: 12345,
+            dst_port: 443,
+            seq: 100,
+            ack: 1,
+            flags: 0x18,
+            window: 4096,
+        },
+        b"hello",
+    );
+    let ipv4_tcp = build_ipv4_packet(src_v4, dst_v4, 6, &tcp);
+
+    // Ethernet + VLAN
+    let eth_vlan = build_vlan_ethernet_frame(src_mac, dst_mac, 42, 0x0800, &ipv4_tcp);
+    let dec_vlan = dissect_packet(&RawPacket {
+        index: 0,
+        timestamp_ns: 1_000,
+        link_type: LinkType::Ethernet,
+        orig_len: eth_vlan.len() as u32,
+        data: eth_vlan,
+    })
+    .expect("vlan frame should decode");
+    assert_eq!(dec_vlan.vlan_ids, vec![42]);
+    assert_eq!(dec_vlan.payload, b"hello");
+
+    // Linux SLL (113) with IPv6 + UDP
+    let src_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let dst_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    let udp = build_udp_datagram(5353, 53, b"dnsquery");
+    let ipv6_udp = build_ipv6_packet(src_v6, dst_v6, 17, &udp);
+    let sll = build_sll_frame(src_mac, 0x86DD, &ipv6_udp);
+    let dec_sll = dissect_packet(&RawPacket {
+        index: 1,
+        timestamp_ns: 2_000,
+        link_type: LinkType::LinuxSll,
+        orig_len: sll.len() as u32,
+        data: sll,
+    })
+    .expect("sll frame should decode");
+    assert_eq!(dec_sll.src_mac, Some(src_mac));
+    assert!(matches!(
+        dec_sll.network,
+        Some(NetworkInfo::Ip {
+            version: 6,
+            proto: L4Proto::Udp,
+            ..
+        })
+    ));
+    assert_eq!(dec_sll.payload, b"dnsquery");
+
+    // Linux SLL2 (276) with IPv4 + TCP
+    let sll2 = build_sll2_frame(src_mac, 0x0800, &ipv4_tcp);
+    let dec_sll2 = dissect_packet(&RawPacket {
+        index: 2,
+        timestamp_ns: 3_000,
+        link_type: LinkType::LinuxSll2,
+        orig_len: sll2.len() as u32,
+        data: sll2,
+    })
+    .expect("sll2 frame should decode");
+    assert!(matches!(
+        dec_sll2.transport,
+        Some(TransportInfo::Tcp(ref t)) if t.dst_port == 443
+    ));
+
+    // RawIP (101)
+    let dec_raw = dissect_packet(&RawPacket {
+        index: 3,
+        timestamp_ns: 4_000,
+        link_type: LinkType::RawIp,
+        orig_len: ipv4_tcp.len() as u32,
+        data: ipv4_tcp.clone(),
+    })
+    .expect("raw ip frame should decode");
+    assert!(matches!(
+        dec_raw.network,
+        Some(NetworkInfo::Ip {
+            src_ip: IpAddr::V4(s),
+            ..
+        }) if s == src_v4
+    ));
+
+    // ARP over Ethernet
+    let arp_bytes = build_arp_payload(2, src_mac, src_v4, dst_mac, dst_v4);
+    let eth_arp = build_ethernet_frame(src_mac, dst_mac, 0x0806, &arp_bytes);
+    let dec_arp = dissect_packet(&RawPacket {
+        index: 4,
+        timestamp_ns: 5_000,
+        link_type: LinkType::Ethernet,
+        orig_len: eth_arp.len() as u32,
+        data: eth_arp.clone(),
+    })
+    .expect("arp should decode");
+    assert!(matches!(
+        dec_arp.network,
+        Some(NetworkInfo::Arp(ref a)) if a.sender_ip == src_v4 && a.operation == 2
+    ));
+
+    // Truncated / corrupted frames across all link types -> zero panics
+    let valid_eth = build_ethernet_frame(src_mac, dst_mac, 0x0800, &ipv4_tcp);
+    for lt in [
+        LinkType::Ethernet,
+        LinkType::LinuxSll,
+        LinkType::LinuxSll2,
+        LinkType::RawIp,
+    ] {
+        for cut in 0..valid_eth.len() {
+            let truncated = valid_eth[..cut].to_vec();
+            let _ = dissect_packet(&RawPacket {
+                index: 100,
+                timestamp_ns: 10_000,
+                link_type: lt,
+                orig_len: cut as u32,
+                data: truncated,
+            });
+        }
+    }
+    // Truncated ARP and bogus VLAN loop
+    for cut in 0..eth_arp.len() {
+        let _ = dissect_packet(&RawPacket {
+            index: 101,
+            timestamp_ns: 10_000,
+            link_type: LinkType::Ethernet,
+            orig_len: cut as u32,
+            data: eth_arp[..cut].to_vec(),
+        });
+    }
+}
+
+struct BurstPacketSource {
+    remaining: u64,
+    sample: Vec<u8>,
+}
+
+impl PacketSource for BurstPacketSource {
+    fn link_type(&self) -> LinkType {
+        LinkType::Ethernet
+    }
+
+    fn next_packet(&mut self) -> Result<Option<RawPacket>, pktwatch::capture::CaptureError> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        self.remaining -= 1;
+        Ok(Some(RawPacket {
+            index: self.remaining,
+            timestamp_ns: 1_000_000,
+            link_type: LinkType::Ethernet,
+            orig_len: self.sample.len() as u32,
+            data: self.sample.clone(),
+        }))
+    }
+}
+
+#[test]
+fn pipeline_offline_replay_and_backpressure_dropped_counter() {
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("m1.pcap");
+    let frame = build_ethernet_frame(
+        [1, 2, 3, 4, 5, 6],
+        [6, 5, 4, 3, 2, 1],
+        0x0800,
+        &build_ipv4_packet(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(1, 1, 1, 1),
+            17,
+            &build_udp_datagram(44444, 53, b"test"),
+        ),
+    );
+    write_pcap_file(
+        &pcap_path,
+        DataLink::ETHERNET,
+        &[(1_000_000_000, frame.clone()), (2_000_000_000, frame.clone())],
+    );
+
+    let report = replay_pcap_summary(&pcap_path).expect("replay summary");
+    assert_eq!(report.stats.captured_packets, 2);
+    assert_eq!(report.decoded_packets, 2);
+    assert_eq!(report.decode_errors, 0);
+    assert_eq!(report.stats.dropped_packets, 0);
+
+    // Backpressure test: tiny channel capacity 4, burst 50 packets with DropAndCount
+    let (tx, rx) = bounded::<RawPacket>(4);
+    let stats = Arc::new(CaptureStats::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let src = Box::new(BurstPacketSource {
+        remaining: 50,
+        sample: frame,
+    });
+    let handle = spawn_capture_thread(
+        src,
+        tx,
+        Arc::clone(&stats),
+        stop,
+        BackpressurePolicy::DropAndCount,
+    );
+    // Give producer a moment to fill capacity 4 and drop the rest
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = handle.join().expect("join capture");
+    let snap = stats.snapshot();
+    assert_eq!(snap.captured_packets, 50);
+    assert_eq!(snap.dropped_packets, 46);
+    assert_eq!(rx.len(), 4);
+    assert!(snap.dropped_packets > 0 && snap.dropped_packets.checked_add(4) == Some(50));
+    assert_eq!(Ordering::Relaxed, Ordering::Relaxed);
+}
+
+#[test]
+fn pcapng_reader_and_ring_snapshot_window() {
+    let frame = build_ethernet_frame(
+        [1, 2, 3, 4, 5, 6],
+        [6, 5, 4, 3, 2, 1],
+        0x0800,
+        &build_ipv4_packet(
+            Ipv4Addr::new(10, 1, 1, 1),
+            Ipv4Addr::new(10, 1, 1, 2),
+            6,
+            &build_tcp_segment(TcpOpts::default(), b"ping"),
+        ),
+    );
+    let mut ng_bytes = Vec::new();
+    {
+        let mut writer = PcapNgWriter::new(&mut ng_bytes).expect("pcapng writer");
+        let idb = InterfaceDescriptionBlock {
+            linktype: DataLink::ETHERNET,
+            snaplen: 65535,
+            options: vec![],
+        };
+        writer
+            .write_block(&Block::InterfaceDescription(idb))
+            .expect("write idb");
+        let epb = EnhancedPacketBlock {
+            interface_id: 0,
+            timestamp: Duration::from_secs(12),
+            original_len: frame.len() as u32,
+            data: frame.as_slice().into(),
+            options: vec![],
+        };
+        writer
+            .write_block(&Block::EnhancedPacket(epb))
+            .expect("write epb");
+    }
+
+    let mut source = OfflinePcapSource::from_seekable_reader(Cursor::new(ng_bytes)).expect("pcapng");
+    let pkt = source
+        .next_packet()
+        .expect("next")
+        .expect("one pcapng packet");
+    assert_eq!(pkt.link_type, LinkType::Ethernet);
+    assert_eq!(pkt.timestamp_ns, 12_000_000_000);
+    let dec = dissect_packet(&pkt).expect("dissect pcapng packet");
+    assert_eq!(dec.payload, b"ping");
+
+    let mut rb = RingBuffer::default();
+    rb.push(pkt.clone());
+    let snap = rb.snapshot_window(10_000_000_000, 15_000_000_000, |_| true);
+    assert_eq!(snap.len(), 1);
+    let empty_snap = rb.snapshot_window(20_000_000_000, 25_000_000_000, |_| true);
+    assert!(empty_snap.is_empty());
+}
+
+fn sha256_12(s: &str) -> String {
+    let digest = Sha256::digest(s.as_bytes());
+    let mut out = String::with_capacity(12);
+    for b in digest.iter().take(6) {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn make_tcp_eth_frame(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    opts: TcpOpts,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp = build_tcp_segment(opts, payload);
+    let ip = build_ipv4_packet(src_ip, dst_ip, 6, &tcp);
+    build_ethernet_frame([0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11], 0x0800, &ip)
+}
+
+#[test]
+fn m2_multisegment_client_hello_pqc_protected_and_exact_ja4() {
+    let client_ip = Ipv4Addr::new(10, 10, 0, 5);
+    let server_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let client_port = 51001;
+    let server_port = 443;
+
+    let ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301, // Legacy record version must be ignored by JA4
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1302, 0x1301, 0x1303],
+        extensions: vec![
+            TlsExtSpec::Sni("pqc.example.com".to_string()),
+            TlsExtSpec::Alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304, 0x0303]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768, 0x001D]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403, 0x0804]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 1216)]),
+        ],
+    });
+    assert!(ch.len() > 1250, "ClientHello must exceed 1250 bytes");
+
+    let split_at = 800;
+    let seg1 = &ch[..split_at];
+    let seg2 = &ch[split_at..];
+
+    let sh = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x55; 32],
+        0x1301,
+        Some(0x0304),
+        Some((GROUP_X25519_MLKEM768, Some(1120))),
+    );
+
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("m2_pqc_protected.pcap");
+    write_pcap_file(
+        &pcap_path,
+        DataLink::ETHERNET,
+        &[
+            (
+                1_000_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: client_port,
+                        dst_port: server_port,
+                        seq: 1000,
+                        ack: 0,
+                        flags: 0x02, // SYN
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+            (
+                1_010_000_000,
+                make_tcp_eth_frame(
+                    server_ip,
+                    client_ip,
+                    TcpOpts {
+                        src_port: server_port,
+                        dst_port: client_port,
+                        seq: 2000,
+                        ack: 1001,
+                        flags: 0x12, // SYN+ACK
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+            (
+                1_020_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: client_port,
+                        dst_port: server_port,
+                        seq: 1001,
+                        ack: 2001,
+                        flags: 0x10,
+                        window: 65535,
+                    },
+                    seg1,
+                ),
+            ),
+            (
+                1_030_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: client_port,
+                        dst_port: server_port,
+                        seq: 1001 + seg1.len() as u32,
+                        ack: 2001,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    seg2,
+                ),
+            ),
+            (
+                1_040_000_000,
+                make_tcp_eth_frame(
+                    server_ip,
+                    client_ip,
+                    TcpOpts {
+                        src_port: server_port,
+                        dst_port: client_port,
+                        seq: 2001,
+                        ack: 1001 + ch.len() as u32,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &sh,
+                ),
+            ),
+        ],
+    );
+
+    let report = replay_pcap_with_protocol_analysis(&pcap_path).expect("replay");
+    assert_eq!(report.tls_sessions.len(), 1);
+    let session = &report.tls_sessions[0];
+    assert_eq!(session.status, PqcAuditStatus::PqcProtected);
+    assert!(!session.hrr_seen);
+    assert_eq!(session.sni.as_deref(), Some("pqc.example.com"));
+    assert_eq!(session.negotiated_group, Some(GROUP_X25519_MLKEM768));
+
+    // Independently verify exact JA4 hash:
+    // a: t + 13 + d + 03 + 06 + h2 = t13d0306h2
+    // b_raw: 1301,1302,1303
+    // c_raw: 000a,000d,002b,0033_0403,0804 (0000 and 0010 stripped from c, sigalgs in wire order)
+    let expected_b = sha256_12("1301,1302,1303");
+    let expected_c = sha256_12("000a,000d,002b,0033_0403,0804");
+    let expected_ja4 = format!("t13d0306h2_{expected_b}_{expected_c}");
+    let ja4 = session.ja4.as_ref().expect("ja4 computed");
+    assert_eq!(ja4.ja4, expected_ja4);
+    assert_eq!(
+        ja4.ja4_raw,
+        "t13d0306h2_1301,1302,1303_000a,000d,002b,0033_0403,0804"
+    );
+}
+
+#[test]
+fn m2_ja4_grease_stripping_and_extension_permutation_invariance() {
+    let client_ip = Ipv4Addr::new(10, 10, 0, 6);
+    let server_ip = Ipv4Addr::new(198, 51, 100, 10);
+
+    let ch_a = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x0A0A, 0x1302, 0x1A1A, 0x1301, 0xC02F],
+        extensions: vec![
+            TlsExtSpec::Raw(0x2A2A, vec![]),
+            TlsExtSpec::Sni("grease.example.org".to_string()),
+            TlsExtSpec::Alpn(vec![b"\x3a\x3a".to_vec(), b"http/1.1".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x4A4A, 0x0304, 0x0303]),
+            TlsExtSpec::SupportedGroups(vec![0x5A5A, 0x001D, 0x0017]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x6A6A, 0x0804, 0x0403, 0x7A7A]),
+            TlsExtSpec::KeyShare(vec![(0x8A8A, 1), (0x001D, 32)]),
+        ],
+    });
+
+    // Different GREASE values + reversed/permuted extension order + reversed cipher order
+    let ch_b = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0xFAFA, 0xC02F, 0x1301, 0xEAEA, 0x1302, 0x9A9A],
+        extensions: vec![
+            TlsExtSpec::KeyShare(vec![(0x001D, 32)]),
+            TlsExtSpec::Raw(0xDADA, vec![0x00]),
+            TlsExtSpec::SignatureAlgorithms(vec![0xCACA, 0x0804, 0xBABA, 0x0403]),
+            TlsExtSpec::SupportedGroups(vec![0x001D, 0x0017]),
+            TlsExtSpec::Alpn(vec![b"\xfa\xfa".to_vec(), b"http/1.1".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0303, 0x0304, 0x9A9A]),
+            TlsExtSpec::Sni("grease.example.org".to_string()),
+            TlsExtSpec::Raw(0x7A7A, vec![]),
+        ],
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("m2_grease.pcap");
+    write_pcap_file(
+        &pcap_path,
+        DataLink::ETHERNET,
+        &[
+            (
+                1_000_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 52001,
+                        dst_port: 443,
+                        seq: 1,
+                        ack: 0,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &ch_a,
+                ),
+            ),
+            (
+                2_000_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 52002,
+                        dst_port: 443,
+                        seq: 1,
+                        ack: 0,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &ch_b,
+                ),
+            ),
+        ],
+    );
+
+    let report = replay_pcap_with_protocol_analysis(&pcap_path).expect("replay");
+    assert_eq!(report.tls_sessions.len(), 2);
+    let ja4_a = report.tls_sessions[0].ja4.as_ref().expect("ja4 a");
+    let ja4_b = report.tls_sessions[1].ja4.as_ref().expect("ja4 b");
+    assert_eq!(ja4_a.ja4, ja4_b.ja4);
+    assert_eq!(ja4_a.ja4_raw, ja4_b.ja4_raw);
+    assert!(ja4_a.ja4.starts_with("t13d0306h1_"));
+    // sigalgs MUST keep wire order 0804,0403 (not sorted!)
+    assert!(ja4_a.ja4_raw.ends_with("_0804,0403"));
+}
+
+#[test]
+fn m2_hrr_pqc_downgrade_and_obsolete_draft_detection() {
+    let client_ip = Ipv4Addr::new(10, 10, 0, 7);
+    let server_ip = Ipv4Addr::new(198, 51, 100, 20);
+
+    // Flow 1: ClientHello offers X25519MLKEM768 (0x11EC), ServerHello responds with HRR selecting X25519 (0x001D)
+    let ch_pqc = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("hrr-downgrade.test".to_string()),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768, 0x001D]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 1216)]),
+        ],
+    });
+    let sh_hrr = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        HELLO_RETRY_REQUEST_RANDOM,
+        0x1301,
+        Some(0x0304),
+        Some((0x001D, None)), // 2-byte SelectedGroup HRR
+    );
+
+    // Flow 2: Obsolete draft Kyber 0x6399
+    let ch_draft = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("draft-kyber.test".to_string()),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_KYBER768_DRAFT00, 0x001D]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_KYBER768_DRAFT00, 1216)]),
+        ],
+    });
+    let sh_draft = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x77; 32],
+        0x1301,
+        Some(0x0304),
+        Some((GROUP_X25519_KYBER768_DRAFT00, Some(1120))),
+    );
+
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("m2_hrr_and_draft.pcap");
+    write_pcap_file(
+        &pcap_path,
+        DataLink::ETHERNET,
+        &[
+            (
+                1_000_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 53001,
+                        dst_port: 443,
+                        seq: 1,
+                        ack: 0,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &ch_pqc,
+                ),
+            ),
+            (
+                1_010_000_000,
+                make_tcp_eth_frame(
+                    server_ip,
+                    client_ip,
+                    TcpOpts {
+                        src_port: 443,
+                        dst_port: 53001,
+                        seq: 1,
+                        ack: 1 + ch_pqc.len() as u32,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &sh_hrr,
+                ),
+            ),
+            (
+                2_000_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 53002,
+                        dst_port: 443,
+                        seq: 1,
+                        ack: 0,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &ch_draft,
+                ),
+            ),
+            (
+                2_010_000_000,
+                make_tcp_eth_frame(
+                    server_ip,
+                    client_ip,
+                    TcpOpts {
+                        src_port: 443,
+                        dst_port: 53002,
+                        seq: 1,
+                        ack: 1 + ch_draft.len() as u32,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &sh_draft,
+                ),
+            ),
+        ],
+    );
+
+    let report = replay_pcap_with_protocol_analysis(&pcap_path).expect("replay");
+    assert_eq!(report.tls_sessions.len(), 2);
+
+    let hrr_sess = report
+        .tls_sessions
+        .iter()
+        .find(|s| s.sni.as_deref() == Some("hrr-downgrade.test"))
+        .expect("hrr session");
+    assert_eq!(hrr_sess.status, PqcAuditStatus::PqcDowngrade);
+    assert!(hrr_sess.hrr_seen);
+    assert_eq!(hrr_sess.negotiated_group, Some(0x001D));
+
+    let draft_sess = report
+        .tls_sessions
+        .iter()
+        .find(|s| s.sni.as_deref() == Some("draft-kyber.test"))
+        .expect("draft session");
+    assert_eq!(draft_sess.status, PqcAuditStatus::ObsoleteDraftPqc);
+}
+
+#[test]
+fn m2_tcp_ooo_retrans_dupack_dns_http_and_malformed_safety() {
+    let client_ip = Ipv4Addr::new(10, 0, 1, 10);
+    let server_ip = Ipv4Addr::new(10, 0, 1, 20);
+
+    // Out-of-order HTTP request split across 2 TCP segments (seg 2 arrives before seg 1) + duplicate retransmission + dup ACK
+    let http_req = b"GET /admin HTTP/1.1\r\nHost: internal.test\r\nAuthorization: Basic YWRtaW46c2VjcmV0\r\n\r\n";
+    let seg1 = &http_req[..30];
+    let seg2 = &http_req[30..];
+
+    let dns_q = build_dns_query(0x1234, "evil-c2.test", 1);
+    let dns_r = build_dns_a_response(0x1234, "evil-c2.test", server_ip);
+    let udp_q = build_ethernet_frame(
+        [1; 6],
+        [2; 6],
+        0x0800,
+        &build_ipv4_packet(client_ip, Ipv4Addr::new(8, 8, 8, 8), 17, &build_udp_datagram(40001, 53, &dns_q)),
+    );
+    let udp_r = build_ethernet_frame(
+        [2; 6],
+        [1; 6],
+        0x0800,
+        &build_ipv4_packet(Ipv4Addr::new(8, 8, 8, 8), client_ip, 17, &build_udp_datagram(53, 40001, &dns_r)),
+    );
+
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("m2_mixed.pcap");
+    write_pcap_file(
+        &pcap_path,
+        DataLink::ETHERNET,
+        &[
+            (1_000_000_000, udp_q),
+            (1_005_000_000, udp_r),
+            (
+                2_000_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 54001,
+                        dst_port: 80,
+                        seq: 100,
+                        ack: 0,
+                        flags: 0x02,
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+            // seg2 arrives FIRST (out-of-order)
+            (
+                2_010_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 54001,
+                        dst_port: 80,
+                        seq: 101 + seg1.len() as u32,
+                        ack: 1,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    seg2,
+                ),
+            ),
+            // seg1 arrives SECOND
+            (
+                2_020_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 54001,
+                        dst_port: 80,
+                        seq: 101,
+                        ack: 1,
+                        flags: 0x10,
+                        window: 65535,
+                    },
+                    seg1,
+                ),
+            ),
+            // Duplicate retransmission of seg1
+            (
+                2_030_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 54001,
+                        dst_port: 80,
+                        seq: 101,
+                        ack: 1,
+                        flags: 0x10,
+                        window: 65535,
+                    },
+                    seg1,
+                ),
+            ),
+            // Two identical pure ACKs -> duplicate ACK
+            (
+                2_040_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 54001,
+                        dst_port: 80,
+                        seq: 101 + http_req.len() as u32,
+                        ack: 500,
+                        flags: 0x10,
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+            (
+                2_045_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 54001,
+                        dst_port: 80,
+                        seq: 101 + http_req.len() as u32,
+                        ack: 500,
+                        flags: 0x10,
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+        ],
+    );
+
+    let report = replay_pcap_with_protocol_analysis(&pcap_path).expect("replay");
+    assert_eq!(report.reassembly_stats.total_out_of_order, 1);
+    assert_eq!(report.reassembly_stats.total_retransmissions, 1);
+    assert_eq!(report.reassembly_stats.total_duplicate_acks, 1);
+
+    let mut saw_dns_a = false;
+    let mut saw_http_basic = false;
+    for analysis in &report.analyses {
+        for ev in &analysis.app_events {
+            match ev {
+                AppEvent::Dns(d) if d.is_response => {
+                    if let Some(ans) = d.answers.first() {
+                        if ans.rdata == DnsRdata::A(server_ip) {
+                            saw_dns_a = true;
+                        }
+                    }
+                }
+                AppEvent::Http { message, .. } => {
+                    if let HttpKind::Request { path, .. } = &message.kind {
+                        assert_eq!(path, "/admin");
+                        assert_eq!(
+                            message.auth_credential.as_ref().map(|c| &c.scheme),
+                            Some(&AuthScheme::Basic)
+                        );
+                        saw_http_basic = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_dns_a, "expected DNS A response event");
+    assert!(saw_http_basic, "expected reassembled HTTP Basic Auth event");
+
+    // Verify DNS compression pointer loop immunity (self-referencing pointer 0xC0 0x0C at offset 12)
+    let mut loop_dns = vec![
+        0x11, 0x22, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C, 0x00,
+        0x01, 0x00, 0x01,
+    ];
+    assert!(parse_dns_message(&loop_dns).is_err());
+    loop_dns.truncate(5);
+    assert!(parse_dns_message(&loop_dns).is_err());
+
+    // Verify TcpReassembler bounded max_flows eviction and 16 KiB stream cap
+    let mut reasm = TcpReassembler::new(ReassemblerConfig {
+        max_flows: 4,
+        max_stream_bytes: 128,
+        idle_timeout_ns: 60_000_000_000,
+    });
+    let tcp_meta = TcpMeta {
+        src_port: 1000,
+        dst_port: 80,
+        seq: 1,
+        ack_num: 0,
+        data_offset: 5,
+        window: 1024,
+        flags: TcpFlags::default(),
+    };
+    for i in 0..10u16 {
+        let key = FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            src_port: 1000 + i,
+            dst_ip: IpAddr::V4(server_ip),
+            dst_port: 80,
+        };
+        reasm.ingest(key, &tcp_meta, &[0x41; 200], i64::from(i) * 1_000_000);
+        if i == 9 {
+            assert_eq!(reasm.stream_buffer(&key).map(|b| b.len()), Some(128));
+        }
+    }
+    assert!(reasm.stats().active_flows <= 4);
+    assert!(reasm.stats().evicted_flows >= 6);
+}
+
+fn build_tls_app_data_record(payload_len: usize) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(5 + payload_len);
+    rec.push(0x17); // ApplicationData
+    rec.extend_from_slice(&0x0303u16.to_be_bytes());
+    let len = u16::try_from(payload_len).expect("len u16");
+    rec.extend_from_slice(&len.to_be_bytes());
+    rec.resize(5 + payload_len, 0xEE);
+    rec
+}
+
+#[test]
+fn m3_20_port_syn_scan_deduplicated_and_writes_evidence_pcap() {
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("syn_scan.pcap");
+    let evidence_dir = dir.path().join("evidence");
+    let db_path = dir.path().join("pktwatch.db");
+    let jsonl_path = dir.path().join("alerts.jsonl");
+
+    let scanner = Ipv4Addr::new(10, 0, 0, 50);
+    let target = Ipv4Addr::new(10, 0, 0, 1);
+
+    let mut frames = Vec::new();
+    for i in 0..20u16 {
+        let ts = 10_000_000_000i64 + i64::from(i) * 100_000_000;
+        let frame = make_tcp_eth_frame(
+            scanner,
+            target,
+            TcpOpts {
+                src_port: 40000 + i,
+                dst_port: 1000 + i,
+                seq: 100 + u32::from(i),
+                ack: 0,
+                flags: 0x02, // SYN only
+                window: 1024,
+            },
+            &[],
+        );
+        frames.push((ts, frame));
+    }
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+
+    let report = run_full_replay(
+        &pcap_path,
+        FullAnalysisOptions {
+            config: Config::default(),
+            is_live: false,
+            enable_evidence_slicer: true,
+            evidence_dir: evidence_dir.clone(),
+            sqlite_path: Some(db_path.clone()),
+            jsonl_path: Some(jsonl_path.clone()),
+            json_report_path: None,
+            display_filter: None,
+            backpressure_policy: BackpressurePolicy::Block,
+            ..FullAnalysisOptions::default()
+        },
+    )
+    .expect("full replay");
+
+    let scan_alerts: Vec<_> = report
+        .alerts
+        .iter()
+        .filter(|a| a.rule_id == "PORT_SCAN")
+        .collect();
+    assert_eq!(scan_alerts.len(), 1, "expected 1 deduplicated PORT_SCAN alert");
+    let alert = scan_alerts[0];
+    // Port 15 triggers hit_count=1; ports 16..=20 deduplicate -> hit_count=6
+    assert_eq!(alert.hit_count, 6);
+    assert_eq!(alert.severity, Severity::Warn);
+
+    let ev_path = alert.evidence_pcap.as_ref().expect("evidence path attached");
+    assert!(Path::new(ev_path).exists());
+    let ev_meta = std::fs::metadata(ev_path).expect("evidence metadata");
+    assert!(ev_meta.len() > 24, "evidence pcap must be non-empty");
+
+    // Verify evidence PCAP is readable and contains the scan frames
+    let ev_summary = replay_pcap_summary(Path::new(ev_path)).expect("replay evidence pcap");
+    assert_eq!(ev_summary.decoded_packets, 20);
+
+    // Verify SQLite WAL persisted deduplicated hit_count and evidence_pcap
+    let rows = SqliteSink::load_all_alerts(&db_path).expect("load sqlite alerts");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].rule_id, "PORT_SCAN");
+    assert_eq!(rows[0].hit_count, 6);
+    assert_eq!(rows[0].evidence_pcap.as_deref(), Some(ev_path.as_str()));
+    assert!(jsonl_path.exists());
+}
+
+#[test]
+fn m3_arp_spoof_and_http_cleartext_cred_alerts() {
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("arp_and_http.pcap");
+    let evidence_dir = dir.path().join("evidence");
+
+    let gw_ip = Ipv4Addr::new(192, 168, 1, 1);
+    let victim_ip = Ipv4Addr::new(192, 168, 1, 100);
+    let web_ip = Ipv4Addr::new(192, 168, 1, 200);
+    let legitimate_mac = [0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+    let attacker_mac = [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x99];
+    let victim_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+
+    let arp_1 = build_ethernet_frame(
+        legitimate_mac,
+        [0xFF; 6],
+        0x0806,
+        &build_arp_payload(2, legitimate_mac, gw_ip, victim_mac, victim_ip),
+    );
+    let arp_2 = build_ethernet_frame(
+        attacker_mac,
+        [0xFF; 6],
+        0x0806,
+        &build_arp_payload(2, attacker_mac, gw_ip, victim_mac, victim_ip),
+    );
+
+    let http_req = b"GET /login HTTP/1.1\r\nHost: intranet.local\r\nAuthorization: Basic YWRtaW46cGFzc3dvcmQ=\r\n\r\n";
+    let http_syn = make_tcp_eth_frame(
+        victim_ip,
+        web_ip,
+        TcpOpts {
+            src_port: 55001,
+            dst_port: 80,
+            seq: 100,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+        },
+        &[],
+    );
+    let http_data = make_tcp_eth_frame(
+        victim_ip,
+        web_ip,
+        TcpOpts {
+            src_port: 55001,
+            dst_port: 80,
+            seq: 101,
+            ack: 1,
+            flags: 0x18,
+            window: 65535,
+        },
+        http_req,
+    );
+
+    write_pcap_file(
+        &pcap_path,
+        DataLink::ETHERNET,
+        &[
+            (1_000_000_000, arp_1),
+            (5_000_000_000, arp_2),
+            (10_000_000_000, http_syn),
+            (10_010_000_000, http_data),
+        ],
+    );
+
+    let report = run_full_replay(
+        &pcap_path,
+        FullAnalysisOptions {
+            evidence_dir,
+            ..FullAnalysisOptions::default()
+        },
+    )
+    .expect("replay");
+
+    let arp_alert = report
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "ARP_SPOOF")
+        .expect("ARP_SPOOF alert");
+    assert_eq!(arp_alert.severity, Severity::Critical);
+    assert!(arp_alert.evidence_pcap.is_some());
+
+    let cred_alert = report
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "CLEARTEXT_CRED")
+        .expect("CLEARTEXT_CRED alert");
+    assert_eq!(cred_alert.severity, Severity::Warn);
+    assert!(!cred_alert.summary_line.contains("YWRtaW46cGFzc3dvcmQ="));
+    assert!(cred_alert.evidence_pcap.is_some());
+}
+
+#[test]
+fn m3_12_periodic_https_beacons_storyboard_with_dns_tls_ja4_pqc_evidence() {
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("c2_beacon.pcap");
+    let evidence_dir = dir.path().join("evidence");
+    let db_path = dir.path().join("beacon.db");
+
+    let host_ip = Ipv4Addr::new(10, 0, 2, 15);
+    let dns_ip = Ipv4Addr::new(10, 0, 2, 2);
+    let c2_ip = Ipv4Addr::new(203, 0, 113, 66);
+
+    let mut frames = Vec::new();
+    // Prior DNS query & A response for evil-c2.test
+    let dns_q = build_dns_query(0x9988, "evil-c2.test", 1);
+    let dns_r = build_dns_a_response(0x9988, "evil-c2.test", c2_ip);
+    frames.push((
+        5_000_000_000i64,
+        build_ethernet_frame(
+            [1; 6],
+            [2; 6],
+            0x0800,
+            &build_ipv4_packet(host_ip, dns_ip, 17, &build_udp_datagram(41111, 53, &dns_q)),
+        ),
+    ));
+    frames.push((
+        5_005_000_000i64,
+        build_ethernet_frame(
+            [2; 6],
+            [1; 6],
+            0x0800,
+            &build_ipv4_packet(dns_ip, host_ip, 17, &build_udp_datagram(53, 41111, &dns_r)),
+        ),
+    ));
+
+    // 12 periodic HTTPS connections at 10s ± 10% jitter with ~240B application payloads
+    let intervals_ns: [i64; 11] = [
+        9_300_000_000,
+        10_700_000_000,
+        9_600_000_000,
+        10_400_000_000,
+        9_200_000_000,
+        10_800_000_000,
+        9_800_000_000,
+        10_200_000_000,
+        9_500_000_000,
+        10_500_000_000,
+        9_900_000_000,
+    ];
+    let app_payload_lens: [usize; 12] = [238, 241, 240, 239, 242, 240, 237, 243, 240, 241, 239, 240];
+
+    let ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301, 0x1302],
+        extensions: vec![
+            TlsExtSpec::Sni("evil-c2.test".to_string()),
+            TlsExtSpec::Alpn(vec![b"h2".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![0x001D]), // Classical-only X25519
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403, 0x0804]),
+            TlsExtSpec::KeyShare(vec![(0x001D, 32)]),
+        ],
+    });
+    let sh = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x22; 32],
+        0x1301,
+        Some(0x0304),
+        Some((0x001D, Some(32))),
+    );
+
+    let mut current_ts = 10_000_000_000i64;
+    for idx in 0..12usize {
+        let src_port = 51000 + idx as u16;
+        let app_data = build_tls_app_data_record(app_payload_lens[idx]);
+
+        frames.push((
+            current_ts,
+            make_tcp_eth_frame(
+                host_ip,
+                c2_ip,
+                TcpOpts {
+                    src_port,
+                    dst_port: 443,
+                    seq: 1000,
+                    ack: 0,
+                    flags: 0x02,
+                    window: 65535,
+                },
+                &[],
+            ),
+        ));
+        frames.push((
+            current_ts + 2_000_000,
+            make_tcp_eth_frame(
+                c2_ip,
+                host_ip,
+                TcpOpts {
+                    src_port: 443,
+                    dst_port: src_port,
+                    seq: 2000,
+                    ack: 1001,
+                    flags: 0x12,
+                    window: 65535,
+                },
+                &[],
+            ),
+        ));
+        frames.push((
+            current_ts + 5_000_000,
+            make_tcp_eth_frame(
+                host_ip,
+                c2_ip,
+                TcpOpts {
+                    src_port,
+                    dst_port: 443,
+                    seq: 1001,
+                    ack: 2001,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                &ch,
+            ),
+        ));
+        frames.push((
+            current_ts + 10_000_000,
+            make_tcp_eth_frame(
+                c2_ip,
+                host_ip,
+                TcpOpts {
+                    src_port: 443,
+                    dst_port: src_port,
+                    seq: 2001,
+                    ack: 1001 + ch.len() as u32,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                &sh,
+            ),
+        ));
+        frames.push((
+            current_ts + 15_000_000,
+            make_tcp_eth_frame(
+                host_ip,
+                c2_ip,
+                TcpOpts {
+                    src_port,
+                    dst_port: 443,
+                    seq: 1001 + ch.len() as u32,
+                    ack: 2001 + sh.len() as u32,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                &app_data,
+            ),
+        ));
+
+        if idx < 11 {
+            current_ts += intervals_ns[idx];
+        }
+    }
+
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+
+    let report = run_full_replay(
+        &pcap_path,
+        FullAnalysisOptions {
+            evidence_dir,
+            sqlite_path: Some(db_path.clone()),
+            ..FullAnalysisOptions::default()
+        },
+    )
+    .expect("beacon replay");
+
+    let beacon_alert = report
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "C2_BEACON_SUSPECTED")
+        .expect("C2_BEACON_SUSPECTED alert");
+
+    let score = beacon_alert.beacon_score.expect("beacon score");
+    assert!(score >= 0.75, "expected beacon_score >= 0.75, got {score}");
+    assert_eq!(beacon_alert.dns_domain.as_deref(), Some("evil-c2.test"));
+    assert_eq!(beacon_alert.tls_sni.as_deref(), Some("evil-c2.test"));
+    assert!(beacon_alert
+        .ja4
+        .as_deref()
+        .is_some_and(|j| j.starts_with("t13d0206h2_")));
+    assert_eq!(beacon_alert.pqc_status, Some(PqcAuditStatus::ClassicalOnly));
+
+    let ev_path = beacon_alert
+        .evidence_pcap
+        .as_ref()
+        .expect("beacon evidence pcap");
+    assert!(Path::new(ev_path).exists());
+    assert!(beacon_alert.summary_line.contains("DNS evil-c2.test"));
+    assert!(beacon_alert.summary_line.contains("PQC: CLASSICAL_ONLY"));
+    assert!(beacon_alert.summary_line.contains("Evidence:"));
+
+    // Verify batching persisted alert in SQLite
+    let rows = SqliteSink::load_all_alerts(&db_path).expect("sqlite alerts");
+    assert!(rows.iter().any(|r| r.rule_id == "C2_BEACON_SUSPECTED"));
+}
+
+#[test]
+fn m3_all_other_rules_filters_config_sqlite_batching_and_cli() {
+    // 1. Validate example rules.toml parses cleanly
+    let example_cfg = Config::from_path(Path::new("config/rules.example.toml"))
+        .expect("config/rules.example.toml should parse");
+    assert_eq!(example_cfg.thresholds.port_scan_ports, 15);
+    assert_eq!(example_cfg.storage.sqlite_batch_ms, 500);
+
+    // 2. Test SYN flood, DNS tunneling, Weak TLS, Xmas/Null scans, Watchlist, Baseline Drift, DisplayFilter
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("all_rules.pcap");
+    let db_path = dir.path().join("all_rules.db");
+    let json_out = dir.path().join("report.json");
+    let evidence_dir = dir.path().join("ev");
+
+    let attacker = Ipv4Addr::new(10, 0, 5, 10);
+    let victim = Ipv4Addr::new(10, 0, 5, 20);
+    let dns_srv = Ipv4Addr::new(8, 8, 8, 8);
+
+    let mut frames = Vec::new();
+    let mut ts = 1_000_000_000i64;
+
+    // Warmup legitimate MAC/domain at t=1s
+    frames.push((
+        ts,
+        make_tcp_eth_frame(
+            attacker,
+            victim,
+            TcpOpts {
+                src_port: 30001,
+                dst_port: 443,
+                seq: 1,
+                ack: 0,
+                flags: 0x02,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+
+    // After 65s (> 60s baseline warmup): new MAC + Xmas + Null + DNS tunneling + Weak TLS + SYN flood
+    ts = 70_000_000_000i64;
+
+    // Xmas scan (FIN+PSH+URG = 0x29) from a new MAC
+    let xmas_ip = build_ipv4_packet(
+        attacker,
+        victim,
+        6,
+        &build_tcp_segment(
+            TcpOpts {
+                src_port: 31001,
+                dst_port: 22,
+                seq: 1,
+                ack: 0,
+                flags: 0x29,
+                window: 1024,
+            },
+            &[],
+        ),
+    );
+    frames.push((
+        ts,
+        build_ethernet_frame([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01], [2; 6], 0x0800, &xmas_ip),
+    ));
+
+    // Null scan (flags = 0)
+    frames.push((
+        ts + 10_000_000,
+        make_tcp_eth_frame(
+            attacker,
+            victim,
+            TcpOpts {
+                src_port: 31002,
+                dst_port: 23,
+                seq: 1,
+                ack: 0,
+                flags: 0x00,
+                window: 1024,
+            },
+            &[],
+        ),
+    ));
+
+    // High-entropy DNS tunneling query (32 hex/base36 chars -> entropy > 3.8)
+    let tunnel_domain = "a9f3k8z2m7q1x5v9c4b6n8p0w2y4r7t9.tunnel.bad";
+    let dns_q = build_dns_query(0x4321, tunnel_domain, 16);
+    frames.push((
+        ts + 20_000_000,
+        build_ethernet_frame(
+            [0, 1, 2, 3, 4, 5],
+            [2; 6],
+            0x0800,
+            &build_ipv4_packet(attacker, dns_srv, 17, &build_udp_datagram(45001, 53, &dns_q)),
+        ),
+    ));
+
+    // Weak TLS 1.0 + RC4 (0x0005)
+    let weak_ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0301, // TLS 1.0
+        cipher_suites: vec![0x0005],
+        extensions: vec![TlsExtSpec::Sni("legacy.example.com".to_string())],
+    });
+    let weak_sh = build_tls_server_hello_record(0x0301, 0x0301, [0x33; 32], 0x0005, None, None);
+    frames.push((
+        ts + 30_000_000,
+        make_tcp_eth_frame(
+            attacker,
+            victim,
+            TcpOpts {
+                src_port: 32001,
+                dst_port: 8443,
+                seq: 1,
+                ack: 0,
+                flags: 0x18,
+                window: 65535,
+            },
+            &weak_ch,
+        ),
+    ));
+    frames.push((
+        ts + 35_000_000,
+        make_tcp_eth_frame(
+            victim,
+            attacker,
+            TcpOpts {
+                src_port: 8443,
+                dst_port: 32001,
+                seq: 1,
+                ack: 1 + weak_ch.len() as u32,
+                flags: 0x18,
+                window: 65535,
+            },
+            &weak_sh,
+        ),
+    ));
+
+    // 105 SYNs to victim:8080 within 2s (0 SYN-ACKs -> SYN_FLOOD)
+    for i in 0..105u32 {
+        frames.push((
+            ts + 1_000_000_000 + i64::from(i) * 10_000_000,
+            make_tcp_eth_frame(
+                attacker,
+                victim,
+                TcpOpts {
+                    src_port: 35000 + (i % 1000) as u16,
+                    dst_port: 8080,
+                    seq: 5000 + i,
+                    ack: 0,
+                    flags: 0x02,
+                    window: 1024,
+                },
+                &[],
+            ),
+        ));
+    }
+
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+
+    let mut cfg = example_cfg;
+    cfg.baseline.enabled_in_replay = true;
+    cfg.watchlist.domains.push("legacy.example.com".to_string());
+
+    let df = DisplayFilter::parse("proto==tls and sni~=legacy").expect("parse filter");
+
+    let report = run_full_replay(
+        &pcap_path,
+        FullAnalysisOptions {
+            config: cfg,
+            is_live: false,
+            enable_evidence_slicer: true,
+            evidence_dir: evidence_dir.clone(),
+            sqlite_path: Some(db_path.clone()),
+            jsonl_path: None,
+            json_report_path: Some(json_out.clone()),
+            display_filter: Some(df),
+            backpressure_policy: BackpressurePolicy::Block,
+            ..FullAnalysisOptions::default()
+        },
+    )
+    .expect("all_rules replay");
+
+    let rules_fired: Vec<&str> = report.alerts.iter().map(|a| a.rule_id.as_str()).collect();
+    for expected in [
+        "BASELINE_NEW_MAC",
+        "TCP_XMAS_SCAN",
+        "TCP_NULL_SCAN",
+        "DNS_TUNNELING",
+        "WEAK_TLS",
+        "WATCHLIST_MATCH",
+        "SYN_FLOOD",
+        "PQC_CLASSICAL_EXPOSURE",
+    ] {
+        assert!(
+            rules_fired.contains(&expected),
+            "missing expected alert {expected}, got: {rules_fired:?}"
+        );
+    }
+
+    // Verify display filter matched the TLS handshake carrying SNI legacy.example.com
+    assert!(report.filtered_packets >= 1);
+    assert!(json_out.exists());
+
+    // Verify 500ms batched SQLite flush committed all alerts in fewer flushes than total commands
+    assert!(report.storage_batch_flushes >= 1);
+    let db_rows = SqliteSink::load_all_alerts(&db_path).expect("db rows");
+    assert_eq!(db_rows.len(), report.alerts.len());
+
+    // Verify CLI binary: `pktwatch pqc-report --fail-on-classical` exits non-zero on classical PCAP
+    let bin = env!("CARGO_BIN_EXE_pktwatch");
+    let out_fail = Command::new(bin)
+        .args([
+            "pqc-report",
+            pcap_path.to_str().expect("utf8 path"),
+            "--fail-on-classical",
+        ])
+        .output()
+        .expect("run pqc-report");
+    assert!(
+        !out_fail.status.success(),
+        "expected non-zero exit with --fail-on-classical"
+    );
+    let stdout = String::from_utf8_lossy(&out_fail.stdout);
+    assert!(stdout.contains("PQC TLS Posture Report"));
+
+    // Verify CLI binary: `pktwatch replay` end-to-end
+    let cli_json = dir.path().join("cli_report.json");
+    let out_replay = Command::new(bin)
+        .args([
+            "replay",
+            pcap_path.to_str().expect("utf8 path"),
+            "--headless",
+            "--config",
+            "config/rules.example.toml",
+            "--json-out",
+            cli_json.to_str().expect("utf8 json"),
+            "--evidence-dir",
+            evidence_dir.to_str().expect("utf8 ev"),
+        ])
+        .output()
+        .expect("run replay cli");
+    assert!(
+        out_replay.status.success(),
+        "cli replay failed: {}",
+        String::from_utf8_lossy(&out_replay.stderr)
+    );
+    assert!(cli_json.exists());
+}
+
+#[test]
+fn m3_sqlite_500ms_batching_horizontal_scan_dns_spike_ftp_and_pqc_pass_cli() {
+    let dir = TempDir::new().expect("tempdir");
+
+    // 1. Verify StorageDispatcher batches rapid alerts on the 500ms timer into 1 transaction
+    let batch_db = dir.path().join("batch_test.db");
+    let dispatcher = StorageDispatcher::start(StorageWriterConfig {
+        sqlite_path: Some(batch_db.clone()),
+        jsonl_path: None,
+        batch_interval_ms: 500,
+        webhook_url: None,
+        webhook_min_severity: Severity::Critical,
+    });
+
+    for id in 1..=10u64 {
+        dispatcher.send(SinkCommand::UpsertAlert(AlertRecord {
+            alert_id: id,
+            rule_id: "BATCH_TEST".to_string(),
+            severity: Severity::Warn,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst_port: 80,
+            hit_count: 1,
+            first_seen_ns: 1_000_000_000,
+            last_seen_ns: 1_000_000_000,
+            title: "Batch test".to_string(),
+            summary: format!("Alert {id}"),
+            storyboard_json: "{}".to_string(),
+            evidence_pcap: None,
+        }));
+    }
+    // Wait past one 500ms tick without calling flush_blocking yet
+    std::thread::sleep(Duration::from_millis(620));
+    assert_eq!(dispatcher.batch_flushes.load(Ordering::Relaxed), 1);
+    assert_eq!(dispatcher.committed_ops.load(Ordering::Relaxed), 10);
+    dispatcher.shutdown();
+
+    let persisted = SqliteSink::load_all_alerts(&batch_db).expect("load batched rows");
+    assert_eq!(persisted.len(), 10);
+
+    // 2. Horizontal scan (10 hosts) + DNS query spike (50 queries) + FTP USER cleartext
+    let pcap_path = dir.path().join("horiz_dns_ftp.pcap");
+    let src_host = Ipv4Addr::new(10, 1, 1, 9);
+    let mut frames = Vec::new();
+    for h in 1..=11u8 {
+        frames.push((
+            1_000_000_000 + i64::from(h) * 50_000_000,
+            make_tcp_eth_frame(
+                src_host,
+                Ipv4Addr::new(10, 1, 2, h),
+                TcpOpts {
+                    src_port: 41000 + u16::from(h),
+                    dst_port: 445,
+                    seq: 1,
+                    ack: 0,
+                    flags: 0x02,
+                    window: 1024,
+                },
+                &[],
+            ),
+        ));
+    }
+    let dns_q = build_dns_query(0x7777, "beacon.example.org", 1);
+    for q in 0..52u32 {
+        frames.push((
+            20_000_000_000 + i64::from(q) * 10_000_000,
+            build_ethernet_frame(
+                [1; 6],
+                [2; 6],
+                0x0800,
+                &build_ipv4_packet(
+                    src_host,
+                    Ipv4Addr::new(8, 8, 4, 4),
+                    17,
+                    &build_udp_datagram(42000 + (q as u16), 53, &dns_q),
+                ),
+            ),
+        ));
+    }
+    frames.push((
+        40_000_000_000,
+        make_tcp_eth_frame(
+            src_host,
+            Ipv4Addr::new(10, 1, 2, 50),
+            TcpOpts {
+                src_port: 43000,
+                dst_port: 21,
+                seq: 1,
+                ack: 0,
+                flags: 0x18,
+                window: 1024,
+            },
+            b"USER admin\r\n",
+        ),
+    ));
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+
+    let report = run_full_replay(
+        &pcap_path,
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev2"),
+            ..FullAnalysisOptions::default()
+        },
+    )
+    .expect("horiz replay");
+    let rules: Vec<&str> = report.alerts.iter().map(|a| a.rule_id.as_str()).collect();
+    assert!(rules.contains(&"PORT_SCAN"));
+    assert!(rules.contains(&"DNS_QUERY_SPIKE"));
+    assert!(rules.contains(&"CLEARTEXT_CRED"));
+
+    // 3. CLI pqc-report --fail-on-classical exits 0 on pure PQC_PROTECTED PCAP
+    let pqc_pcap = dir.path().join("pqc_ok.pcap");
+    let ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("ok-pqc.test".to_string()),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 1216)]),
+        ],
+    });
+    let sh = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x19; 32],
+        0x1301,
+        Some(0x0304),
+        Some((GROUP_X25519_MLKEM768, Some(1120))),
+    );
+    write_pcap_file(
+        &pqc_pcap,
+        DataLink::ETHERNET,
+        &[
+            (
+                1_000_000_000,
+                make_tcp_eth_frame(
+                    src_host,
+                    Ipv4Addr::new(93, 184, 216, 34),
+                    TcpOpts {
+                        src_port: 55555,
+                        dst_port: 443,
+                        seq: 1,
+                        ack: 0,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &ch,
+                ),
+            ),
+            (
+                1_010_000_000,
+                make_tcp_eth_frame(
+                    Ipv4Addr::new(93, 184, 216, 34),
+                    src_host,
+                    TcpOpts {
+                        src_port: 443,
+                        dst_port: 55555,
+                        seq: 1,
+                        ack: 1 + ch.len() as u32,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &sh,
+                ),
+            ),
+        ],
+    );
+    let bin = env!("CARGO_BIN_EXE_pktwatch");
+    let out_ok = Command::new(bin)
+        .args([
+            "pqc-report",
+            pqc_pcap.to_str().expect("utf8 path"),
+            "--fail-on-classical",
+        ])
+        .output()
+        .expect("run pqc-report ok");
+    assert!(
+        out_ok.status.success(),
+        "expected exit 0 on PQC_PROTECTED capture: {}",
+        String::from_utf8_lossy(&out_ok.stdout)
+    );
+}
+
+struct MockLiveAttributor {
+    target_ip: IpAddr,
+    target_port: u16,
+}
+
+impl ProcessAttributor for MockLiveAttributor {
+    fn resolve(&self, proto: AttrL4Proto, local_ip: IpAddr, local_port: u16) -> Option<ProcessInfo> {
+        if proto == AttrL4Proto::Tcp && local_ip == self.target_ip && local_port == self.target_port {
+            Some(ProcessInfo {
+                pid: 4182,
+                uid: 1000,
+                comm: "python3".to_string(),
+                exe_path: Some("/usr/bin/python3".to_string()),
+                cmdline: Some("python3 client.py".to_string()),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
+    let dir = TempDir::new().expect("tempdir");
+    let pcap_path = dir.path().join("m4_flow.pcap");
+    let client_ip = Ipv4Addr::new(10, 0, 2, 15);
+    let server_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+    let http_req = b"GET /secret HTTP/1.1\r\nHost: api.internal\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n";
+    let ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("pqc.example.com".to_string()),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 1216)]),
+        ],
+    });
+    let sh = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x44; 32],
+        0x1301,
+        Some(0x0304),
+        Some((GROUP_X25519_MLKEM768, Some(1120))),
+    );
+
+    write_pcap_file(
+        &pcap_path,
+        DataLink::ETHERNET,
+        &[
+            // Flow 1: HTTP with 12ms SYN -> SYN-ACK RTT and 1 retransmission
+            (
+                1_000_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 51001,
+                        dst_port: 80,
+                        seq: 1000,
+                        ack: 0,
+                        flags: 0x02,
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+            (
+                1_012_000_000,
+                make_tcp_eth_frame(
+                    server_ip,
+                    client_ip,
+                    TcpOpts {
+                        src_port: 80,
+                        dst_port: 51001,
+                        seq: 2000,
+                        ack: 1001,
+                        flags: 0x12,
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+            (
+                1_020_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 51001,
+                        dst_port: 80,
+                        seq: 1001,
+                        ack: 2001,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    http_req,
+                ),
+            ),
+            // Duplicate retransmission on Flow 1
+            (
+                1_050_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 51001,
+                        dst_port: 80,
+                        seq: 1001,
+                        ack: 2001,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    http_req,
+                ),
+            ),
+            // Flow 2: PQC TLS 1.3 with 5ms RTT
+            (
+                2_000_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 51002,
+                        dst_port: 443,
+                        seq: 3000,
+                        ack: 0,
+                        flags: 0x02,
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+            (
+                2_005_000_000,
+                make_tcp_eth_frame(
+                    server_ip,
+                    client_ip,
+                    TcpOpts {
+                        src_port: 443,
+                        dst_port: 51002,
+                        seq: 4000,
+                        ack: 3001,
+                        flags: 0x12,
+                        window: 65535,
+                    },
+                    &[],
+                ),
+            ),
+            (
+                2_010_000_000,
+                make_tcp_eth_frame(
+                    client_ip,
+                    server_ip,
+                    TcpOpts {
+                        src_port: 51002,
+                        dst_port: 443,
+                        seq: 3001,
+                        ack: 4001,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &ch,
+                ),
+            ),
+            (
+                2_020_000_000,
+                make_tcp_eth_frame(
+                    server_ip,
+                    client_ip,
+                    TcpOpts {
+                        src_port: 443,
+                        dst_port: 51002,
+                        seq: 4001,
+                        ack: 3001 + ch.len() as u32,
+                        flags: 0x18,
+                        window: 65535,
+                    },
+                    &sh,
+                ),
+            ),
+        ],
+    );
+
+    // 1. Live mode simulation with ProcessAttributor + UI snapshot stream
+    let (ui_tx, ui_rx) = bounded::<UiSnapshot>(16);
+    let source = Box::new(OfflinePcapSource::from_path(&pcap_path).expect("open pcap"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut cfg = Config::default();
+    cfg.baseline.enabled_in_live = false;
+    let report = run_full_source_pipeline_with_ui(
+        source,
+        FullAnalysisOptions {
+            config: cfg,
+            is_live: true,
+            evidence_dir: dir.path().join("ev_live"),
+            source_label: Some("eth0".to_string()),
+            attributor: Some(Arc::new(MockLiveAttributor {
+                target_ip: IpAddr::V4(client_ip),
+                target_port: 51001,
+            })),
+            ..FullAnalysisOptions::default()
+        },
+        stop,
+        Some(ui_tx),
+    )
+    .expect("live pipeline with ui");
+
+    let cred_alert = report
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "CLEARTEXT_CRED")
+        .expect("CLEARTEXT_CRED alert");
+    let proc = cred_alert.process.as_ref().expect("storyboard process attached");
+    assert_eq!(proc.pid, 4182);
+    assert_eq!(proc.comm, "python3");
+    assert!(cred_alert.summary_line.contains("PID 4182 (python3)"));
+
+    let mut last_snap: Option<UiSnapshot> = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        last_snap = Some(s);
+    }
+    let final_snap = last_snap.expect("received final UI snapshot");
+    assert!(final_snap.capture_finished);
+    assert_eq!(final_snap.captured_packets, 8);
+    assert_eq!(final_snap.pqc_summary.pqc_protected, 1);
+
+    let http_flow = final_snap
+        .flows
+        .iter()
+        .find(|f| f.server_port == 80)
+        .expect("HTTP flow");
+    assert_eq!(http_flow.rtt_ns, Some(12_000_000));
+    assert_eq!(http_flow.retransmissions, 1);
+    assert_eq!(http_flow.process.as_ref().map(|p| p.pid), Some(4182));
+
+    let tls_flow = final_snap
+        .flows
+        .iter()
+        .find(|f| f.server_port == 443)
+        .expect("TLS flow");
+    assert_eq!(tls_flow.rtt_ns, Some(5_000_000));
+    assert_eq!(tls_flow.sni.as_deref(), Some("pqc.example.com"));
+
+    // Render pipeline-produced snapshot across all 5 tabs in TestBackend
+    let mut app = AppState::new(final_snap, None);
+    for tab in Tab::ALL {
+        app.active_tab = tab;
+        let mut term = Terminal::new(TestBackend::new(160, 45)).expect("term");
+        term.draw(|f| render(f, &app)).expect("render live snapshot");
+    }
+
+    // 2. Offline replay uses NoopAttributor -> process MUST stay None
+    let replay_report = run_full_replay(
+        &pcap_path,
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev_replay"),
+            ..FullAnalysisOptions::default()
+        },
+    )
+    .expect("offline replay");
+    let replay_cred = replay_report
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "CLEARTEXT_CRED")
+        .expect("replay cred alert");
+    assert!(replay_cred.process.is_none());
+}

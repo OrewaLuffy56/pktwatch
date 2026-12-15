@@ -1,0 +1,39 @@
+[package]
+name = "pktwatch"
+version = "0.1.0"
+edition = "2021"
+description = "Memory-safe Rust packet analyzer, real-time alert engine, and RFC 10024 Post-Quantum TLS auditor"
+license = "MIT"
+repository = "https://github.com/OrewaLuffy56/pktwatch"
+keywords = ["pcap", "security", "pqc", "ja4", "tui"]
+categories = ["network-programming", "command-line-utilities"]
+autotests = false
+
+[[test]]
+name = "pipeline_integration"
+path = "tests/pipeline_integration.rs"
+
+[features]
+default = ["live-capture"]
+live-capture = ["dep:pcap"]
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+crossterm = "0.29"
+etherparse = "0.16"
+pcap = { version = "2", optional = true }
+pcap-file = "2"
+ratatui = "0.30"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,194 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="100%" role="img" aria-label="pktwatch animated packet processing pipeline">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#181825" />
+      <stop offset="50%" stop-color="#1e1e2e" />
+      <stop offset="100%" stop-color="#181825" />
+    </linearGradient>
+
+    <linearGradient id="core-border" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#89b4fa" />
+      <stop offset="50%" stop-color="#a6e3a1" />
+      <stop offset="100%" stop-color="#fab387" />
+    </linearGradient>
+
+    <linearGradient id="slicer-border" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f9e2af" />
+      <stop offset="100%" stop-color="#f38ba8" />
+    </linearGradient>
+
+    <pattern id="tech-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#313244" stroke-width="1" stroke-opacity="0.45" />
+    </pattern>
+
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="3.5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+
+    <filter id="soft-glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="6" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Base rounded canvas + subtle tech grid -->
+  <rect x="1" y="1" width="1198" height="318" rx="16" fill="url(#bg-grad)" stroke="#313244" stroke-width="2" />
+  <rect x="8" y="8" width="1184" height="304" rx="12" fill="url(#tech-grid)" />
+
+  <!-- Subtle radar rings behind center engine core -->
+  <g transform="translate(600, 160)" fill="none">
+    <circle r="110" stroke="#89b4fa" stroke-width="1" stroke-opacity="0.18">
+      <animate attributeName="r" values="95;148;95" dur="4.5s" repeatCount="indefinite" />
+      <animate attributeName="stroke-opacity" values="0.28;0.04;0.28" dur="4.5s" repeatCount="indefinite" />
+    </circle>
+    <circle r="130" stroke="#a6e3a1" stroke-width="1" stroke-opacity="0.12">
+      <animate attributeName="r" values="120;156;120" dur="5.6s" repeatCount="indefinite" />
+      <animate attributeName="stroke-opacity" values="0.20;0.03;0.20" dur="5.6s" repeatCount="indefinite" />
+    </circle>
+  </g>
+
+  <!-- Incoming lane labels (Left) -->
+  <g font-family="ui-monospace, 'JetBrains Mono', 'Fira Code', monospace">
+    <!-- Top Lane: TLS 1.3 · ML-KEM -->
+    <rect x="30" y="40" width="194" height="52" rx="10" fill="#181825" stroke="#a6e3a1" stroke-width="1.5" stroke-opacity="0.75" />
+    <circle cx="48" cy="66" r="4.5" fill="#a6e3a1" filter="url(#glow)" />
+    <text x="62" y="62" fill="#a6e3a1" font-size="12.5" font-weight="700">TLS 1.3 · ML-KEM</text>
+    <text x="62" y="79" fill="#a6adc8" font-size="10.5">Post-Quantum ClientHello</text>
+
+    <!-- Middle Lane: DNS · HTTP/1.x -->
+    <rect x="30" y="134" width="194" height="52" rx="10" fill="#181825" stroke="#89b4fa" stroke-width="1.5" stroke-opacity="0.75" />
+    <circle cx="48" cy="160" r="4.5" fill="#89b4fa" filter="url(#glow)" />
+    <text x="62" y="156" fill="#89b4fa" font-size="12.5" font-weight="700">DNS · HTTP/1.x</text>
+    <text x="62" y="173" fill="#a6adc8" font-size="10.5">Name + Header Streams</text>
+
+    <!-- Bottom Lane: SYN / C2 BEACON -->
+    <rect x="30" y="228" width="194" height="52" rx="10" fill="#181825" stroke="#f38ba8" stroke-width="1.5" stroke-opacity="0.75" />
+    <circle cx="48" cy="254" r="4.5" fill="#f38ba8" filter="url(#glow)" />
+    <text x="62" y="250" fill="#f38ba8" font-size="12.5" font-weight="700">SYN / C2 BEACON</text>
+    <text x="62" y="267" fill="#a6adc8" font-size="10.5">Scans · Periodic Jitter</text>
+  </g>
+
+  <!-- Incoming signal trails (Left -> Center Core) -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M 224 66 C 316 66, 356 126, 444 126" stroke="#a6e3a1" stroke-width="2" stroke-opacity="0.35" stroke-dasharray="6 6">
+      <animate attributeName="stroke-dashoffset" values="24;0" dur="1.4s" repeatCount="indefinite" />
+    </path>
+    <path d="M 224 160 L 444 160" stroke="#89b4fa" stroke-width="2" stroke-opacity="0.35" stroke-dasharray="6 6">
+      <animate attributeName="stroke-dashoffset" values="24;0" dur="1.2s" repeatCount="indefinite" />
+    </path>
+    <path d="M 224 254 C 316 254, 356 194, 444 194" stroke="#f38ba8" stroke-width="2" stroke-opacity="0.35" stroke-dasharray="6 6">
+      <animate attributeName="stroke-dashoffset" values="24;0" dur="1.5s" repeatCount="indefinite" />
+    </path>
+  </g>
+
+  <!-- Animated moving incoming packets -->
+  <g>
+    <!-- Emerald TLS packet + echo -->
+    <g filter="url(#glow)">
+      <rect x="-12" y="-7" width="24" height="14" rx="5" fill="#181825" stroke="#a6e3a1" stroke-width="1.8" />
+      <circle cx="0" cy="0" r="3" fill="#a6e3a1" />
+      <animateMotion path="M 224 66 C 316 66, 356 126, 444 126" dur="2.8s" repeatCount="indefinite" />
+    </g>
+    <circle r="4" fill="#a6e3a1" opacity="0.85" filter="url(#glow)">
+      <animateMotion path="M 224 66 C 316 66, 356 126, 444 126" dur="2.8s" begin="1.4s" repeatCount="indefinite" />
+    </circle>
+
+    <!-- Blue DNS/HTTP packet + echo -->
+    <g filter="url(#glow)">
+      <rect x="-12" y="-7" width="24" height="14" rx="5" fill="#181825" stroke="#89b4fa" stroke-width="1.8" />
+      <circle cx="0" cy="0" r="3" fill="#89b4fa" />
+      <animateMotion path="M 224 160 L 444 160" dur="2.4s" begin="0.3s" repeatCount="indefinite" />
+    </g>
+    <circle r="4" fill="#89b4fa" opacity="0.85" filter="url(#glow)">
+      <animateMotion path="M 224 160 L 444 160" dur="2.4s" begin="1.5s" repeatCount="indefinite" />
+    </circle>
+
+    <!-- Crimson SYN/Beacon threat packet + echo -->
+    <g filter="url(#glow)">
+      <rect x="-12" y="-7" width="24" height="14" rx="5" fill="#181825" stroke="#f38ba8" stroke-width="1.8" />
+      <circle cx="0" cy="0" r="3" fill="#f38ba8" />
+      <animateMotion path="M 224 254 C 316 254, 356 194, 444 194" dur="3.1s" begin="0.6s" repeatCount="indefinite" />
+    </g>
+    <circle r="4" fill="#f38ba8" opacity="0.85" filter="url(#glow)">
+      <animateMotion path="M 224 254 C 316 254, 356 194, 444 194" dur="3.1s" begin="2.15s" repeatCount="indefinite" />
+    </circle>
+  </g>
+
+  <!-- Center PKTWATCH Engine Core Card -->
+  <g font-family="ui-monospace, 'JetBrains Mono', 'Fira Code', monospace">
+    <rect x="444" y="72" width="312" height="176" rx="16" fill="#181825" stroke="url(#core-border)" stroke-width="2" filter="url(#soft-glow)" />
+    <rect x="445" y="73" width="310" height="28" rx="15" fill="#1e1e2e" />
+    <line x1="445" y1="101" x2="755" y2="101" stroke="#313244" stroke-width="1" />
+
+    <circle cx="465" cy="87" r="4" fill="#a6e3a1">
+      <animate attributeName="opacity" values="1;0.35;1" dur="2s" repeatCount="indefinite" />
+    </circle>
+    <text x="477" y="91" fill="#89b4fa" font-size="10.5" font-weight="700">PKTWATCH ENGINE</text>
+    <text x="740" y="91" text-anchor="end" fill="#a6adc8" font-size="10">BOUNDED · ZERO-PANIC</text>
+
+    <text x="600" y="138" text-anchor="middle" fill="#cdd6f4" font-size="31" font-weight="800" letter-spacing="1.5">pktwatch</text>
+    <text x="600" y="164" text-anchor="middle" fill="#a6adc8" font-size="12">Deep Packet Analyzer · Alert Engine</text>
+    <text x="600" y="183" text-anchor="middle" fill="#89b4fa" font-size="12" font-weight="600">RFC 10024 PQC TLS Auditor</text>
+
+    <!-- Pipeline stage pills inside core card -->
+    <rect x="466" y="201" width="268" height="28" rx="8" fill="#1e1e2e" stroke="#313244" stroke-width="1" />
+    <text x="600" y="219" text-anchor="middle" fill="#cdd6f4" font-size="11">TCP Reassembly · JA4 · /proc · WAL</text>
+  </g>
+
+  <!-- Outgoing signal trails (Center Core -> Right Output Cards) -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M 756 126 C 824 126, 846 66, 912 66" stroke="#a6e3a1" stroke-width="2" stroke-opacity="0.38" stroke-dasharray="6 6">
+      <animate attributeName="stroke-dashoffset" values="24;0" dur="1.4s" repeatCount="indefinite" />
+    </path>
+    <path d="M 756 160 L 912 160" stroke="#89b4fa" stroke-width="2" stroke-opacity="0.38" stroke-dasharray="6 6">
+      <animate attributeName="stroke-dashoffset" values="24;0" dur="1.2s" repeatCount="indefinite" />
+    </path>
+    <path d="M 756 194 C 824 194, 846 254, 912 254" stroke="#fab387" stroke-width="2" stroke-opacity="0.38" stroke-dasharray="6 6">
+      <animate attributeName="stroke-dashoffset" values="24;0" dur="1.5s" repeatCount="indefinite" />
+    </path>
+  </g>
+
+  <!-- Animated moving outgoing tokens -->
+  <g>
+    <circle r="5" fill="#a6e3a1" filter="url(#glow)">
+      <animateMotion path="M 756 126 C 824 126, 846 66, 912 66" dur="2.2s" repeatCount="indefinite" />
+    </circle>
+    <circle r="5" fill="#89b4fa" filter="url(#glow)">
+      <animateMotion path="M 756 160 L 912 160" dur="2.0s" begin="0.5s" repeatCount="indefinite" />
+    </circle>
+    <circle r="5" fill="#f9e2af" filter="url(#glow)">
+      <animateMotion path="M 756 194 C 824 194, 846 254, 912 254" dur="2.4s" begin="0.9s" repeatCount="indefinite" />
+    </circle>
+  </g>
+
+  <!-- Right Status Output Cards -->
+  <g font-family="ui-monospace, 'JetBrains Mono', 'Fira Code', monospace">
+    <!-- Card 1: Emerald PQC_PROTECTED -->
+    <rect x="912" y="36" width="258" height="60" rx="12" fill="#181825" stroke="#a6e3a1" stroke-width="1.6" />
+    <rect x="926" y="48" width="128" height="19" rx="5" fill="#a6e3a1" fill-opacity="0.16" />
+    <circle cx="937" cy="57.5" r="3.5" fill="#a6e3a1" />
+    <text x="946" y="61.5" fill="#a6e3a1" font-size="11.5" font-weight="700">PQC_PROTECTED</text>
+    <text x="928" y="83" fill="#cdd6f4" font-size="11.5">X25519MLKEM768 · TLS 1.3</text>
+
+    <!-- Card 2: Blue STORYBOARD -->
+    <rect x="912" y="130" width="258" height="60" rx="12" fill="#181825" stroke="#89b4fa" stroke-width="1.6" />
+    <rect x="926" y="142" width="104" height="19" rx="5" fill="#89b4fa" fill-opacity="0.16" />
+    <circle cx="937" cy="151.5" r="3.5" fill="#89b4fa" />
+    <text x="946" y="155.5" fill="#89b4fa" font-size="11.5" font-weight="700">STORYBOARD</text>
+    <text x="928" y="177" fill="#cdd6f4" font-size="11.5">PID → DNS → TLS → JA4</text>
+
+    <!-- Card 3: Amber/Crimson BLACK BOX SLICER -->
+    <rect x="912" y="224" width="258" height="60" rx="12" fill="#181825" stroke="url(#slicer-border)" stroke-width="1.6" />
+    <rect x="926" y="236" width="144" height="19" rx="5" fill="#f9e2af" fill-opacity="0.14" />
+    <circle cx="937" cy="245.5" r="3.5" fill="#f38ba8" />
+    <text x="946" y="249.5" fill="#f9e2af" font-size="11.5" font-weight="700">BLACK BOX SLICER</text>
+    <text x="928" y="271" fill="#f38ba8" font-size="11.5">evidence/alert_*.pcap</text>
+  </g>
+</svg>

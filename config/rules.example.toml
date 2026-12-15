@@ -1,0 +1,54 @@
+# Example pktwatch rule & engine configuration
+
+[thresholds]
+port_scan_ports = 15
+port_scan_hosts = 10
+port_scan_window_secs = 10
+syn_flood_count = 100
+syn_flood_window_secs = 5
+syn_ack_ratio_max = 0.1
+dns_entropy_threshold = 3.8
+dns_min_label_len = 24
+dns_spike_count = 50
+dns_spike_window_secs = 10
+arp_spoof_window_secs = 300
+alert_cooldown_secs = 30
+
+[beacon]
+min_samples = 8
+min_span_secs = 30.0
+min_mean_interval_secs = 2.0
+window_size = 32
+max_tuples = 5000
+confidence_divisor = 12.0
+warn_threshold = 0.70
+critical_threshold = 0.85
+allowlist_ips = ["127.0.0.1"]
+allowlist_domains = ["pool.ntp.org"]
+
+[slicer]
+pre_trigger_secs = 30
+post_trigger_secs = 10
+ring_max_age_secs = 60
+ring_max_bytes = 52428800
+max_pending_slices = 64
+
+[baseline]
+learning_window_secs = 60
+enabled_in_live = true
+enabled_in_replay = false
+max_entries = 10000
+
+[watchlist]
+ja4 = []
+domains = ["evil-c2.test"]
+ips = []
+
+[pqc]
+sensitive_domains = ["vault.internal", "auth.example.com"]
+alert_on_classical_tls12 = true
+
+[storage]
+sqlite_batch_ms = 500
+# webhook_url = "https://hooks.example.com/pktwatch"
+webhook_min_severity = "CRITICAL"

@@ -1,0 +1,7 @@
+target/
+*.db*
+evidence/
+*.pcap
+*.pcapng
+*.jsonl
+report.json
