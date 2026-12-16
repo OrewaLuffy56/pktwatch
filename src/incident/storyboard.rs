@@ -248,7 +248,12 @@ impl TrackedFlow {
         ]);
         let dst_label = dot_lines(&[
             "Remote".to_string(),
-            format!("{}:{}", self.server_ip, self.server_port),
+            format!(
+                "{}:{} ({})",
+                self.server_ip,
+                self.server_port,
+                self.service_name.as_deref().unwrap_or("-")
+            ),
             format!(
                 "ASN: {} | Geo: {}",
                 self.asn_info.as_deref().unwrap_or("-"),
@@ -290,7 +295,8 @@ impl TrackedFlow {
 
         dot.push_str("  proc -> src [label=\"socket\"];\n");
         dot.push_str(&format!("  src -> tls [label=\"{flags_summary}\"];\n"));
-        if let Some(rtt) = self.rtt_ns {
+        let display_rtt = self.srtt_ns.or(self.rtt_ns);
+        if let Some(rtt) = display_rtt {
             let rtt_ms = (rtt as f64) / 1_000_000.0;
             dot.push_str(&format!("  tls -> dst [label=\"RTT {rtt_ms:.2}ms\"];\n"));
         } else {
@@ -341,10 +347,13 @@ mod tests {
             ja4: Some("t13d_abc_def".to_string()),
             pqc_status: Some(PqcAuditStatus::PqcProtected),
             rtt_ns: Some(2_500_000),
+            srtt_ns: Some(2_600_000),
+            rtt_jitter_ns: Some(400_000),
             retransmissions: 1,
             duplicate_acks: 0,
             out_of_order: 0,
             zero_window_stalls: 0,
+            service_name: Some("https".to_string()),
             asn_info: Some("AS15133 Edgecast".to_string()),
             country: Some("US".to_string()),
             interface: Some("eth0".to_string()),

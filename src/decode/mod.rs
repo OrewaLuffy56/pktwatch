@@ -1,8 +1,10 @@
 pub mod analyzer;
 pub mod dns;
+pub mod enrich;
 pub mod http;
 pub mod ja4;
 pub mod pqc;
+pub mod quic;
 pub mod tcp_reassembly;
 pub mod tls;
 

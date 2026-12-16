@@ -409,10 +409,11 @@ const INDEX_HTML: &str = r##"<!doctype html>
     } else if (currentTab === 'flows') {
       (snap.flows || []).forEach(f => {
         const tr = document.createElement('tr');
+        const svc = f.service_name ? (f.proto + '/' + f.service_name) : f.proto;
         tr.appendChild(cell(f.client_ip + ':' + f.client_port + ' -> ' + f.server_ip + ':' + f.server_port));
-        tr.appendChild(cell(f.proto, '#89dceb'));
+        tr.appendChild(cell(svc, '#89dceb'));
         tr.appendChild(cell(f.process ? (f.process.pid + '/' + f.process.comm) : '-', '#a6e3a1'));
-        tr.appendChild(cell(f.sni || '-', '#cba6f7'));
+        tr.appendChild(cell(f.sni || f.asn_info || '-', '#cba6f7'));
         tr.appendChild(cell(f.packets));
         tr.appendChild(cell(f.bytes));
         tr.appendChild(cell(f.retransmissions, f.retransmissions > 0 ? '#f9e2af' : '#6c7086'));

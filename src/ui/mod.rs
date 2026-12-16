@@ -32,8 +32,10 @@ use crate::capture::ring_buffer::RingBuffer;
 use crate::capture::{LinkType, RawPacket};
 use crate::config::{DisplayFilter, FilterInspectable, PacketFilterTarget};
 use crate::decode::analyzer::{AppEvent, PacketAnalysis};
+use crate::decode::enrich::iana_service_name;
 use crate::decode::http::HttpKind;
 use crate::decode::pqc::{named_group_name, PqcAuditStatus};
+use crate::decode::quic::QUIC_VERSION_2;
 use crate::decode::tls::looks_like_tls_handshake_record;
 use crate::decode::{ByteSpan, L4Proto, NetworkInfo, TransportInfo};
 use crate::detect::beacon::BeaconEvaluation;
@@ -1887,6 +1889,18 @@ pub fn build_packet_row(
         );
 
     let mut app_infos: Vec<String> = Vec::new();
+    if let Some(q) = &analysis.quic {
+        proto = "QUIC".to_string();
+        let ver_str = if q.version == QUIC_VERSION_2 {
+            "v2"
+        } else {
+            "v1"
+        };
+        app_infos.push(format!(
+            "QUIC {ver_str} Initial pn={} dcid={}",
+            q.packet_number, q.dcid_hex
+        ));
+    }
     for ev in &analysis.app_events {
         match ev {
             AppEvent::Dns(dns) => {
@@ -1923,7 +1937,11 @@ pub fn build_packet_row(
                 server_hello,
                 ..
             } => {
-                proto = "TLS".to_string();
+                if analysis.quic.is_none() {
+                    proto = "TLS".to_string();
+                } else {
+                    proto = "QUIC".to_string();
+                }
                 pqc_status = Some(audit.status);
                 if matches!(
                     audit.status,
@@ -2252,10 +2270,33 @@ pub fn build_packet_row(
                     span: span_of(l4_off.saturating_add(14), 2),
                 },
             ];
+            if let Some(svc) = iana_service_name(L4Proto::Tcp, t.dst_port)
+                .or_else(|| iana_service_name(L4Proto::Tcp, t.src_port))
+            {
+                tcp_fields.push(ProtocolFieldNode {
+                    name: "IANA Service".to_string(),
+                    value: svc.to_string(),
+                    span: span_of(l4_off.saturating_add(2), 2),
+                });
+            }
             if let Some(rtt) = analysis.tcp_health.handshake_rtt_ns {
                 tcp_fields.push(ProtocolFieldNode {
                     name: "Handshake RTT".to_string(),
                     value: format_rtt(Some(rtt)),
+                    span: None,
+                });
+            }
+            if let Some(srtt) = analysis.tcp_health.srtt_ns {
+                tcp_fields.push(ProtocolFieldNode {
+                    name: "EWMA RTT".to_string(),
+                    value: format_rtt(Some(srtt)),
+                    span: None,
+                });
+            }
+            if let Some(jitter) = analysis.tcp_health.rtt_jitter_ns {
+                tcp_fields.push(ProtocolFieldNode {
+                    name: "RTT Jitter".to_string(),
+                    value: format_rtt(Some(jitter)),
                     span: None,
                 });
             }
@@ -2297,36 +2338,79 @@ pub fn build_packet_row(
             });
         }
         Some(TransportInfo::Udp(u)) => {
+            let mut udp_fields = vec![
+                ProtocolFieldNode {
+                    name: "Src Port".to_string(),
+                    value: u.src_port.to_string(),
+                    span: span_of(l4_off, 2),
+                },
+                ProtocolFieldNode {
+                    name: "Dst Port".to_string(),
+                    value: u.dst_port.to_string(),
+                    span: span_of(l4_off.saturating_add(2), 2),
+                },
+                ProtocolFieldNode {
+                    name: "Length".to_string(),
+                    value: u.length.to_string(),
+                    span: span_of(l4_off.saturating_add(4), 2),
+                },
+                ProtocolFieldNode {
+                    name: "Checksum".to_string(),
+                    value: raw_bytes
+                        .get(l4_off.saturating_add(6)..l4_off.saturating_add(8))
+                        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                        .map(|[b0, b1]| format!("0x{b0:02x}{b1:02x}"))
+                        .unwrap_or_else(|| "-".to_string()),
+                    span: span_of(l4_off.saturating_add(6), 2),
+                },
+            ];
+            if let Some(svc) = iana_service_name(L4Proto::Udp, u.dst_port)
+                .or_else(|| iana_service_name(L4Proto::Udp, u.src_port))
+            {
+                udp_fields.push(ProtocolFieldNode {
+                    name: "IANA Service".to_string(),
+                    value: svc.to_string(),
+                    span: span_of(l4_off.saturating_add(2), 2),
+                });
+            }
             layers.push(ProtocolLayerNode {
                 title: format!("UDP ({} -> {}) len={}", u.src_port, u.dst_port, u.length),
                 span: span_of(l4_off, l4_end.saturating_sub(l4_off)),
-                fields: vec![
-                    ProtocolFieldNode {
-                        name: "Src Port".to_string(),
-                        value: u.src_port.to_string(),
-                        span: span_of(l4_off, 2),
-                    },
-                    ProtocolFieldNode {
-                        name: "Dst Port".to_string(),
-                        value: u.dst_port.to_string(),
-                        span: span_of(l4_off.saturating_add(2), 2),
-                    },
-                    ProtocolFieldNode {
-                        name: "Length".to_string(),
-                        value: u.length.to_string(),
-                        span: span_of(l4_off.saturating_add(4), 2),
-                    },
-                    ProtocolFieldNode {
-                        name: "Checksum".to_string(),
-                        value: raw_bytes
-                            .get(l4_off.saturating_add(6)..l4_off.saturating_add(8))
-                            .and_then(|b| <[u8; 2]>::try_from(b).ok())
-                            .map(|[b0, b1]| format!("0x{b0:02x}{b1:02x}"))
-                            .unwrap_or_else(|| "-".to_string()),
-                        span: span_of(l4_off.saturating_add(6), 2),
-                    },
-                ],
+                fields: udp_fields,
             });
+            if let Some(q) = &analysis.quic {
+                let ver_label = if q.version == QUIC_VERSION_2 {
+                    "QUIC v2 (0x6b3343cf)"
+                } else {
+                    "QUIC v1 (0x00000001)"
+                };
+                layers.push(ProtocolLayerNode {
+                    title: format!("{ver_label} Initial"),
+                    span: span_of(payload_off, analysis.decoded.payload.len()),
+                    fields: vec![
+                        ProtocolFieldNode {
+                            name: "Version".to_string(),
+                            value: ver_label.to_string(),
+                            span: span_of(payload_off.saturating_add(1), 4),
+                        },
+                        ProtocolFieldNode {
+                            name: "DCID".to_string(),
+                            value: q.dcid_hex.clone(),
+                            span: None,
+                        },
+                        ProtocolFieldNode {
+                            name: "Packet Number".to_string(),
+                            value: q.packet_number.to_string(),
+                            span: None,
+                        },
+                        ProtocolFieldNode {
+                            name: "CRYPTO Payload".to_string(),
+                            value: format!("{} bytes (decrypted)", q.crypto_bytes_len),
+                            span: None,
+                        },
+                    ],
+                });
+            }
         }
         Some(TransportInfo::Icmp) => {
             layers.push(ProtocolLayerNode {

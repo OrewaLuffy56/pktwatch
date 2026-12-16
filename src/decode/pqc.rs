@@ -205,7 +205,27 @@ impl PqcAuditor {
         ch: &ClientHelloInfo,
         ts_ns: i64,
     ) -> TlsFlowAudit {
-        let ja4 = compute_ja4(ch, Ja4Protocol::Tcp);
+        self.ingest_client_hello(flow_c2s, ch, Ja4Protocol::Tcp, ts_ns, false)
+    }
+
+    pub fn on_quic_client_hello(
+        &mut self,
+        flow_c2s: FlowKey,
+        ch: &ClientHelloInfo,
+        ts_ns: i64,
+    ) -> TlsFlowAudit {
+        self.ingest_client_hello(flow_c2s, ch, Ja4Protocol::Quic, ts_ns, true)
+    }
+
+    fn ingest_client_hello(
+        &mut self,
+        flow_c2s: FlowKey,
+        ch: &ClientHelloInfo,
+        proto: Ja4Protocol,
+        ts_ns: i64,
+        force_pending: bool,
+    ) -> TlsFlowAudit {
+        let ja4 = compute_ja4(ch, proto);
         let client_tls_version = ch
             .supported_versions
             .iter()
@@ -241,7 +261,12 @@ impl PqcAuditor {
         entry.client_offered_standard_pqc |= offered_std_pqc;
         entry.client_offered_draft_pqc |= offered_draft_pqc;
         entry.last_seen_ns = ts_ns;
-        entry.recompute_status();
+        if force_pending {
+            // QUIC ServerHello travels in encrypted Handshake packets and cannot be observed passively.
+            entry.status = PqcAuditStatus::Pending;
+        } else {
+            entry.recompute_status();
+        }
         entry.clone()
     }
 

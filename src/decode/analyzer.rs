@@ -3,6 +3,7 @@ use crate::decode::http::{
     detect_ftp_cleartext_command, parse_http_stream, HttpMessage, HttpParseResult,
 };
 use crate::decode::pqc::{PqcAuditor, TlsFlowAudit};
+use crate::decode::quic::{QuicInitialMeta, QuicInitialTracker};
 use crate::decode::tcp_reassembly::{FlowKey, ReassemblerConfig, TcpHealthEvents, TcpReassembler};
 use crate::decode::tls::{
     parse_tls_handshake_from_stream, ClientHelloInfo, ServerHelloInfo, TlsHandshake, TlsStreamParse,
@@ -33,12 +34,14 @@ pub struct PacketAnalysis {
     pub decoded: DecodedPacket,
     pub tcp_health: TcpHealthEvents,
     pub reassembled_bytes: Vec<u8>,
+    pub quic: Option<QuicInitialMeta>,
     pub app_events: Vec<AppEvent>,
 }
 
 pub struct ProtocolAnalyzer {
     pub reassembler: TcpReassembler,
     pub pqc_auditor: PqcAuditor,
+    pub quic_tracker: QuicInitialTracker,
 }
 
 impl Default for ProtocolAnalyzer {
@@ -52,12 +55,14 @@ impl ProtocolAnalyzer {
         Self {
             reassembler: TcpReassembler::new(reassembler_config),
             pqc_auditor: PqcAuditor::default(),
+            quic_tracker: QuicInitialTracker::default(),
         }
     }
 
     pub fn process_packet(&mut self, decoded: DecodedPacket) -> PacketAnalysis {
         let mut tcp_health = TcpHealthEvents::default();
         let mut reassembled_bytes = Vec::new();
+        let mut quic_meta = None;
         let mut app_events = Vec::new();
 
         if let (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(transport)) =
@@ -68,6 +73,32 @@ impl ProtocolAnalyzer {
                     if udp.src_port == 53 || udp.dst_port == 53 {
                         if let Ok(dns) = parse_dns_message(&decoded.payload) {
                             app_events.push(AppEvent::Dns(dns));
+                        }
+                    } else {
+                        let flow = FlowKey {
+                            src_ip: *src_ip,
+                            src_port: udp.src_port,
+                            dst_ip: *dst_ip,
+                            dst_port: udp.dst_port,
+                        };
+                        let (meta, ch_opt) = self.quic_tracker.process_udp_payload(
+                            flow,
+                            &decoded.payload,
+                            decoded.timestamp_ns,
+                        );
+                        quic_meta = meta;
+                        if let Some(ch) = ch_opt {
+                            let audit = self.pqc_auditor.on_quic_client_hello(
+                                flow,
+                                &ch,
+                                decoded.timestamp_ns,
+                            );
+                            app_events.push(AppEvent::TlsHandshake {
+                                flow,
+                                audit: Box::new(audit),
+                                client_hello: Some(Box::new(ch)),
+                                server_hello: None,
+                            });
                         }
                     }
                 }
@@ -103,6 +134,7 @@ impl ProtocolAnalyzer {
             decoded,
             tcp_health,
             reassembled_bytes,
+            quic: quic_meta,
             app_events,
         }
     }

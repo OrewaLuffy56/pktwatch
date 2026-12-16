@@ -248,26 +248,9 @@ pub fn parse_tls_handshake_from_stream(buf: &[u8]) -> Result<TlsStreamParse, Dec
 
         if let Some(target_len) = expected_total_hs_len {
             if handshake_bytes.len() >= target_len {
-                let mut hs_rdr = CursorReader::new(&handshake_bytes, "TLS Handshake");
-                let msg_type = hs_rdr.read_u8()?;
-                let hs_len = hs_rdr.read_u24()?;
-                let body = hs_rdr.read_slice(hs_len)?;
                 let body_offset = if record_count == 1 { Some(9) } else { None };
-                let handshake = match msg_type {
-                    0x01 => {
-                        let mut ch = parse_client_hello(body)?;
-                        ch.field_spans.record_len = offset;
-                        ch.field_spans.body_offset = body_offset;
-                        TlsHandshake::ClientHello(ch)
-                    }
-                    0x02 => {
-                        let mut sh = parse_server_hello(body)?;
-                        sh.field_spans.record_len = offset;
-                        sh.field_spans.body_offset = body_offset;
-                        TlsHandshake::ServerHello(sh)
-                    }
-                    other => TlsHandshake::OtherHandshake { msg_type: other },
-                };
+                let (handshake, _) =
+                    decode_handshake_message(&handshake_bytes, body_offset, offset)?;
                 return Ok(TlsStreamParse::Complete {
                     handshake: Box::new(handshake),
                     consumed_bytes: offset,
@@ -279,6 +262,88 @@ pub fn parse_tls_handshake_from_stream(buf: &[u8]) -> Result<TlsStreamParse, Dec
     Err(DecodeError::MalformedHeader(
         "TLS handshake fragmented across too many records".to_string(),
     ))
+}
+
+/// Parses a bare TLS handshake message (`msg_type[1] | len[3] | body[len]`) without a 5-byte
+/// TLS record header, as carried inside QUIC `CRYPTO` frames (RFC 9001 Section 4.1).
+pub fn parse_tls_bare_handshake_from_stream(buf: &[u8]) -> Result<TlsStreamParse, DecodeError> {
+    let Some(&msg_type) = buf.first() else {
+        return Ok(TlsStreamParse::NeedMoreData);
+    };
+    if !matches!(
+        msg_type,
+        0x01 | 0x02
+            | 0x04
+            | 0x05
+            | 0x08
+            | 0x0b
+            | 0x0c
+            | 0x0d
+            | 0x0e
+            | 0x0f
+            | 0x10
+            | 0x14
+            | 0x18
+            | 0xfe
+    ) {
+        return Ok(TlsStreamParse::NotTls);
+    }
+    if buf.len() < 4 {
+        return Ok(TlsStreamParse::NeedMoreData);
+    }
+    let mut hs_rdr = CursorReader::new(buf, "TLS Bare Handshake Header");
+    let _ = hs_rdr.read_u8()?;
+    let hs_len = hs_rdr.read_u24()?;
+    if hs_len > MAX_TLS_HANDSHAKE_LEN {
+        return Err(DecodeError::MalformedHeader(format!(
+            "bare TLS handshake body length {hs_len} exceeds limit"
+        )));
+    }
+    let Some(total_len) = 4usize.checked_add(hs_len) else {
+        return Err(DecodeError::MalformedHeader(
+            "bare TLS handshake length overflow".to_string(),
+        ));
+    };
+    if buf.len() < total_len {
+        return Ok(TlsStreamParse::NeedMoreData);
+    }
+    let (handshake, consumed) = decode_handshake_message(buf, None, 0)?;
+    Ok(TlsStreamParse::Complete {
+        handshake: Box::new(handshake),
+        consumed_bytes: consumed,
+    })
+}
+
+fn decode_handshake_message(
+    handshake_bytes: &[u8],
+    body_offset: Option<usize>,
+    record_len: usize,
+) -> Result<(TlsHandshake, usize), DecodeError> {
+    let mut hs_rdr = CursorReader::new(handshake_bytes, "TLS Handshake");
+    let msg_type = hs_rdr.read_u8()?;
+    let hs_len = hs_rdr.read_u24()?;
+    if hs_len > MAX_TLS_HANDSHAKE_LEN {
+        return Err(DecodeError::MalformedHeader(format!(
+            "TLS handshake body length {hs_len} exceeds limit"
+        )));
+    }
+    let body = hs_rdr.read_slice(hs_len)?;
+    let handshake = match msg_type {
+        0x01 => {
+            let mut ch = parse_client_hello(body)?;
+            ch.field_spans.record_len = record_len;
+            ch.field_spans.body_offset = body_offset;
+            TlsHandshake::ClientHello(ch)
+        }
+        0x02 => {
+            let mut sh = parse_server_hello(body)?;
+            sh.field_spans.record_len = record_len;
+            sh.field_spans.body_offset = body_offset;
+            TlsHandshake::ServerHello(sh)
+        }
+        other => TlsHandshake::OtherHandshake { msg_type: other },
+    };
+    Ok((handshake, hs_rdr.pos))
 }
 
 fn parse_u16_len_prefixed_list(data: &[u8], layer: &'static str) -> Result<Vec<u16>, DecodeError> {

@@ -34,6 +34,8 @@ pub struct TcpHealthEvents {
     pub out_of_order: bool,
     pub zero_window: bool,
     pub handshake_rtt_ns: Option<i64>,
+    pub srtt_ns: Option<i64>,
+    pub rtt_jitter_ns: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,7 +55,11 @@ struct StreamState {
     last_window: Option<u16>,
     fin_or_rst_seen: bool,
     pending_syn: Option<(u32, i64)>,
+    pending_data_rtt: Option<(u32, i64)>,
     handshake_rtt_ns: Option<i64>,
+    rtt_samples: u32,
+    srtt_ns: Option<i64>,
+    rttvar_ns: Option<i64>,
     last_seen_ns: i64,
     gen: u64,
     retransmissions: u64,
@@ -73,7 +79,11 @@ impl StreamState {
             last_window: None,
             fin_or_rst_seen: false,
             pending_syn: None,
+            pending_data_rtt: None,
             handshake_rtt_ns: None,
+            rtt_samples: 0,
+            srtt_ns: None,
+            rttvar_ns: None,
             last_seen_ns: ts_ns,
             gen,
             retransmissions: 0,
@@ -92,9 +102,31 @@ impl StreamState {
         self.last_window = None;
         self.fin_or_rst_seen = false;
         self.pending_syn = Some((isn, ts_ns));
+        self.pending_data_rtt = None;
         self.handshake_rtt_ns = None;
+        self.rtt_samples = 0;
+        self.srtt_ns = None;
+        self.rttvar_ns = None;
         self.last_seen_ns = ts_ns;
         self.gen = gen;
+    }
+
+    fn record_rtt_sample(&mut self, sample_ns: i64) {
+        if self.rtt_samples == 0 {
+            self.srtt_ns = Some(sample_ns);
+            self.rttvar_ns = None;
+            self.rtt_samples = 1;
+        } else {
+            let prev_srtt = self.srtt_ns.unwrap_or(sample_ns);
+            let prev_var = self.rttvar_ns.unwrap_or(0);
+            let diff = sample_ns.saturating_sub(prev_srtt).abs();
+            // RFC 6298 EWMA integer approximation: rttvar = (3*rttvar + diff)/4, srtt = (7*srtt + sample)/8
+            let new_var = prev_var.saturating_mul(3).saturating_add(diff) / 4;
+            let new_srtt = prev_srtt.saturating_mul(7).saturating_add(sample_ns) / 8;
+            self.srtt_ns = Some(new_srtt);
+            self.rttvar_ns = Some(new_var);
+            self.rtt_samples = self.rtt_samples.saturating_add(1);
+        }
     }
 }
 
@@ -252,15 +284,32 @@ impl TcpReassembler {
 
         self.lru_queue.push_back((key, gen));
 
-        let mut measured_rtt_ns = None;
+        let mut measured_hs_rtt_ns = None;
+        let mut measured_srtt_ns = None;
+        let mut measured_jitter_ns = None;
         if tcp.flags.is_syn_ack() {
             if let Some(rev_state) = self.flows.get_mut(&key.reverse()) {
                 if let Some((syn_seq, syn_ts_ns)) = rev_state.pending_syn {
                     if tcp.ack_num == syn_seq.wrapping_add(1) && ts_ns >= syn_ts_ns {
                         let rtt = ts_ns.saturating_sub(syn_ts_ns);
                         rev_state.handshake_rtt_ns = Some(rtt);
+                        rev_state.record_rtt_sample(rtt);
                         rev_state.pending_syn = None;
-                        measured_rtt_ns = Some(rtt);
+                        measured_hs_rtt_ns = Some(rtt);
+                        measured_srtt_ns = rev_state.srtt_ns;
+                        measured_jitter_ns = rev_state.rttvar_ns;
+                    }
+                }
+            }
+        } else if tcp.flags.ack && !tcp.flags.syn && !tcp.flags.rst {
+            if let Some(rev_state) = self.flows.get_mut(&key.reverse()) {
+                if let Some((end_seq, sent_ts_ns)) = rev_state.pending_data_rtt {
+                    if (tcp.ack_num.wrapping_sub(end_seq) as i32) >= 0 && ts_ns >= sent_ts_ns {
+                        let rtt = ts_ns.saturating_sub(sent_ts_ns);
+                        rev_state.record_rtt_sample(rtt);
+                        rev_state.pending_data_rtt = None;
+                        measured_srtt_ns = rev_state.srtt_ns;
+                        measured_jitter_ns = rev_state.rttvar_ns;
                     }
                 }
             }
@@ -275,9 +324,15 @@ impl TcpReassembler {
         state.last_seen_ns = ts_ns;
         state.gen = gen;
 
-        if let Some(rtt) = measured_rtt_ns {
-            state.handshake_rtt_ns = Some(rtt);
-            events.handshake_rtt_ns = Some(rtt);
+        if let Some(hs_rtt) = measured_hs_rtt_ns {
+            state.handshake_rtt_ns = Some(hs_rtt);
+            events.handshake_rtt_ns = Some(hs_rtt);
+        }
+        if let Some(srtt) = measured_srtt_ns {
+            events.srtt_ns = Some(srtt);
+        }
+        if let Some(jit) = measured_jitter_ns {
+            events.rtt_jitter_ns = Some(jit);
         }
 
         if tcp.window == 0 && tcp.flags.ack && !tcp.flags.syn && !tcp.flags.rst {
@@ -334,11 +389,16 @@ impl TcpReassembler {
         let diff = tcp.seq.wrapping_sub(next_seq) as i32;
 
         if diff == 0 {
+            if state.pending_data_rtt.is_none() {
+                state.pending_data_rtt = Some((tcp.seq.wrapping_add(seg_len_u32), ts_ns));
+            }
             Self::append_bounded(state, payload, self.config.max_stream_bytes);
             contiguous_bytes.extend_from_slice(payload);
             state.next_seq = Some(next_seq.wrapping_add(seg_len_u32));
             Self::drain_ooo(state, self.config.max_stream_bytes, &mut contiguous_bytes);
         } else if diff < 0 {
+            // Karn's algorithm: retransmissions make RTT ambiguous, clear pending measurement.
+            state.pending_data_rtt = None;
             let overlap = next_seq.wrapping_sub(tcp.seq) as usize;
             state.retransmissions = state.retransmissions.saturating_add(1);
             self.total_retransmissions = self.total_retransmissions.saturating_add(1);
@@ -441,6 +501,14 @@ impl TcpReassembler {
 
     pub fn flow_rtt_ns(&self, key: &FlowKey) -> Option<i64> {
         self.flows.get(key).and_then(|s| s.handshake_rtt_ns)
+    }
+
+    pub fn flow_srtt_ns(&self, key: &FlowKey) -> Option<i64> {
+        self.flows.get(key).and_then(|s| s.srtt_ns)
+    }
+
+    pub fn flow_rtt_jitter_ns(&self, key: &FlowKey) -> Option<i64> {
+        self.flows.get(key).and_then(|s| s.rttvar_ns)
     }
 
     pub fn stats(&self) -> ReassemblyStats {

@@ -1031,6 +1031,17 @@ fn render_flows_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             } else {
                 TEXT_DIM
             };
+            let proto_svc = match &flow.service_name {
+                Some(svc) => format!("{}/{svc}", flow.proto),
+                None => flow.proto.clone(),
+            };
+            let display_rtt = flow.srtt_ns.or(flow.rtt_ns);
+            let rtt_txt = match (display_rtt, flow.rtt_jitter_ns) {
+                (Some(_), Some(j)) => {
+                    format!("{} ±{}", format_rtt(display_rtt), format_rtt(Some(j)))
+                }
+                _ => format_rtt(display_rtt),
+            };
             Row::new(vec![
                 Cell::from((rank + 1).to_string()).style(Style::default().fg(TEXT_DIM)),
                 Cell::from(format!(
@@ -1038,7 +1049,7 @@ fn render_flows_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     flow.client_ip, flow.client_port, flow.server_ip, flow.server_port
                 ))
                 .style(Style::default().fg(TEXT_PRIMARY)),
-                Cell::from(flow.proto.as_str()).style(Style::default().fg(CYAN)),
+                Cell::from(truncate_str(&proto_svc, 12)).style(Style::default().fg(CYAN)),
                 Cell::from(pid_exe).style(Style::default().fg(if flow.process.is_some() {
                     EMERALD
                 } else {
@@ -1048,7 +1059,7 @@ fn render_flows_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 Cell::from(flow.packets.to_string()).style(Style::default().fg(TEXT_SUBTLE)),
                 Cell::from(format_bytes(flow.bytes)).style(Style::default().fg(TEXT_PRIMARY)),
                 Cell::from(bar).style(Style::default().fg(BLUE)),
-                Cell::from(format_rtt(flow.rtt_ns)).style(Style::default().fg(CYAN)),
+                Cell::from(rtt_txt).style(Style::default().fg(CYAN)),
                 Cell::from(flow.retransmissions.to_string()).style(Style::default().fg(retx_color)),
             ])
         })
@@ -1056,14 +1067,14 @@ fn render_flows_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     let widths = [
         Constraint::Length(4),
-        Constraint::Min(26),
-        Constraint::Length(6),
+        Constraint::Min(24),
+        Constraint::Length(12),
         Constraint::Length(16),
         Constraint::Length(20),
         Constraint::Length(7),
         Constraint::Length(8),
         Constraint::Length(11),
-        Constraint::Length(9),
+        Constraint::Length(13),
         Constraint::Length(6),
     ];
 
@@ -2091,8 +2102,10 @@ fn render_inspector_travel(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
             Span::styled("Transport Health: ", Style::default().fg(CYAN)),
             Span::styled(
                 format!(
-                    "RTT={} | Retx={} | DupACK={} | OOO={} | ZeroWin={}",
-                    format_rtt(flow.rtt_ns),
+                    "Svc={} | RTT={} Jitter={} | Retx={} | DupACK={} | OOO={} | ZeroWin={}",
+                    flow.service_name.as_deref().unwrap_or("-"),
+                    format_rtt(flow.srtt_ns.or(flow.rtt_ns)),
+                    format_rtt(flow.rtt_jitter_ns),
                     flow.retransmissions,
                     flow.duplicate_acks,
                     flow.out_of_order,
@@ -2551,10 +2564,13 @@ mod tests {
                 ja4: Some("t13d0306h2_abc_def".to_string()),
                 pqc_status: Some(PqcAuditStatus::PqcProtected),
                 rtt_ns: Some(2_500_000),
+                srtt_ns: Some(2_500_000),
+                rtt_jitter_ns: Some(350_000),
                 retransmissions: 2,
                 duplicate_acks: 1,
                 out_of_order: 0,
                 zero_window_stalls: 1,
+                service_name: Some("https".to_string()),
                 asn_info: Some("AS15133 Edgecast".to_string()),
                 country: Some("US".to_string()),
                 interface: Some("eth0".to_string()),

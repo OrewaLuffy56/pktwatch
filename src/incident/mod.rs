@@ -2,14 +2,17 @@ pub mod slicer;
 pub mod storyboard;
 
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::attribution::{L4Proto as AttrL4Proto, ProcessAttributor, ProcessInfo};
 use crate::decode::analyzer::{AppEvent, PacketAnalysis};
 use crate::decode::dns::DnsRdata;
+use crate::decode::enrich::{iana_service_name, IpEnricher};
 use crate::decode::http::HttpKind;
 use crate::decode::pqc::{PqcAuditStatus, TlsFlowAudit};
+use crate::decode::quic::QUIC_VERSION_2;
 use crate::decode::tcp_reassembly::FlowKey;
 use crate::decode::{L4Proto, NetworkInfo, TransportInfo};
 use crate::detect::beacon::BeaconEvaluation;
@@ -230,11 +233,17 @@ pub struct TrackedFlow {
     pub ja4: Option<String>,
     pub pqc_status: Option<PqcAuditStatus>,
     pub rtt_ns: Option<i64>,
+    #[serde(default)]
+    pub srtt_ns: Option<i64>,
+    #[serde(default)]
+    pub rtt_jitter_ns: Option<i64>,
     pub retransmissions: u64,
     pub duplicate_acks: u64,
     pub out_of_order: u64,
     #[serde(default)]
     pub zero_window_stalls: u64,
+    #[serde(default)]
+    pub service_name: Option<String>,
     #[serde(default)]
     pub asn_info: Option<String>,
     #[serde(default)]
@@ -261,6 +270,7 @@ pub struct CorrelationHub {
     session_transcripts: BoundedMap<SessionKey, StreamTranscript>,
     session_swimlanes: BoundedMap<SessionKey, Vec<SwimlaneEvent>>,
     session_path_meta: BoundedMap<SessionKey, SessionPathMeta>,
+    enricher: IpEnricher,
 }
 
 impl Default for CorrelationHub {
@@ -271,6 +281,10 @@ impl Default for CorrelationHub {
 
 impl CorrelationHub {
     pub fn new() -> Self {
+        Self::with_mmdb_paths(&[])
+    }
+
+    pub fn with_mmdb_paths(mmdb_paths: &[PathBuf]) -> Self {
         Self {
             dns_ip_to_domain: BoundedMap::new(MAX_CACHE_ENTRIES),
             last_dns_by_client: BoundedMap::new(MAX_CACHE_ENTRIES),
@@ -282,7 +296,12 @@ impl CorrelationHub {
             session_transcripts: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
             session_swimlanes: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
             session_path_meta: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
+            enricher: IpEnricher::from_mmdb_paths(mmdb_paths),
         }
+    }
+
+    pub fn set_enricher(&mut self, enricher: IpEnricher) {
+        self.enricher = enricher;
     }
 
     fn is_likely_server_port(port: u16) -> bool {
@@ -428,13 +447,31 @@ impl CorrelationHub {
                 (label, detail, is_anomaly)
             }
             Some(TransportInfo::Udp(u)) => {
-                let base_label =
-                    app_label.unwrap_or_else(|| format!("UDP {}->{}", u.src_port, u.dst_port));
-                let detail = format!(
-                    "len={} payload={}B",
-                    u.length,
-                    analysis.decoded.payload.len()
-                );
+                let quic_prefix = analysis.quic.as_ref().map(|q| {
+                    if q.version == QUIC_VERSION_2 {
+                        "QUIC v2 Initial"
+                    } else {
+                        "QUIC v1 Initial"
+                    }
+                });
+                let base_label = match (quic_prefix, app_label) {
+                    (Some(qp), Some(app)) => format!("{qp} -> {app}"),
+                    (Some(qp), None) => qp.to_string(),
+                    (None, Some(app)) => app,
+                    (None, None) => format!("UDP {}->{}", u.src_port, u.dst_port),
+                };
+                let detail = if let Some(q) = &analysis.quic {
+                    format!(
+                        "dcid={} pn={} crypto={}B len={}",
+                        q.dcid_hex, q.packet_number, q.crypto_bytes_len, u.length
+                    )
+                } else {
+                    format!(
+                        "len={} payload={}B",
+                        u.length,
+                        analysis.decoded.payload.len()
+                    )
+                };
                 (base_label, detail, is_anomaly)
             }
             Some(TransportInfo::Icmp) => (
@@ -500,7 +537,9 @@ impl CorrelationHub {
                 flow_server_port,
                 flow_packets,
                 flow_proc_missing,
+                flow_geo_missing,
             ) = {
+                let svc_hint = iana_service_name(*proto, init_s_port).map(|s| s.to_string());
                 let flow = self
                     .tracked_flows
                     .get_or_insert_with(session_key, || TrackedFlow {
@@ -508,7 +547,11 @@ impl CorrelationHub {
                         client_port: init_c_port,
                         server_ip: init_s_ip,
                         server_port: init_s_port,
-                        proto: proto_label.to_string(),
+                        proto: if analysis.quic.is_some() {
+                            "QUIC".to_string()
+                        } else {
+                            proto_label.to_string()
+                        },
                         packets: 0,
                         bytes: 0,
                         first_seen_ns: ts_ns,
@@ -518,10 +561,13 @@ impl CorrelationHub {
                         ja4: None,
                         pqc_status: None,
                         rtt_ns: None,
+                        srtt_ns: None,
+                        rtt_jitter_ns: None,
                         retransmissions: 0,
                         duplicate_acks: 0,
                         out_of_order: 0,
                         zero_window_stalls: 0,
+                        service_name: svc_hint,
                         asn_info: None,
                         country: None,
                         interface: analysis.decoded.interface.clone(),
@@ -531,6 +577,9 @@ impl CorrelationHub {
                 flow.bytes = flow
                     .bytes
                     .saturating_add(u64::from(analysis.decoded.raw_len));
+                if analysis.quic.is_some() {
+                    flow.proto = "QUIC".to_string();
+                }
                 if ts_ns < flow.first_seen_ns {
                     flow.first_seen_ns = ts_ns;
                 }
@@ -543,6 +592,12 @@ impl CorrelationHub {
 
                 if let Some(rtt) = analysis.tcp_health.handshake_rtt_ns {
                     flow.rtt_ns = Some(rtt);
+                }
+                if let Some(srtt) = analysis.tcp_health.srtt_ns {
+                    flow.srtt_ns = Some(srtt);
+                }
+                if let Some(jitter) = analysis.tcp_health.rtt_jitter_ns {
+                    flow.rtt_jitter_ns = Some(jitter);
                 }
                 if analysis.tcp_health.retransmission {
                     flow.retransmissions = flow.retransmissions.saturating_add(1);
@@ -571,8 +626,22 @@ impl CorrelationHub {
                     flow.server_port,
                     flow.packets,
                     flow.process.is_none(),
+                    flow.asn_info.is_none() && flow.country.is_none(),
                 )
             };
+
+            if self.enricher.is_enabled() && flow_geo_missing && flow_packets <= 2 {
+                let mut info = self.enricher.lookup(flow_server_ip);
+                if info.asn_info.is_none() && info.country.is_none() {
+                    info = self.enricher.lookup(flow_client_ip);
+                }
+                if info.asn_info.is_some() || info.country.is_some() {
+                    if let Some(flow) = self.tracked_flows.get_mut(&session_key) {
+                        flow.asn_info = info.asn_info;
+                        flow.country = info.country;
+                    }
+                }
+            }
 
             if flow_proc_missing && (flow_packets <= 4 || flow_packets % 16 == 1) {
                 if let Some(ap) = attr_proto {
@@ -691,7 +760,7 @@ impl CorrelationHub {
             }
 
             if let Some(audit) = tls_update {
-                let tls_key = SessionKey::from_flow(audit.flow_c2s, 6);
+                let tls_key = SessionKey::from_flow(audit.flow_c2s, proto_code);
                 if let Some(tf) = self.tracked_flows.get(&tls_key).cloned() {
                     let mut updated = tf;
                     updated.client_ip = audit.flow_c2s.src_ip;
@@ -706,11 +775,10 @@ impl CorrelationHub {
                     }
                     updated.pqc_status = Some(audit.status);
                     if updated.process.is_none() {
-                        updated.process = attributor.resolve(
-                            AttrL4Proto::Tcp,
-                            updated.client_ip,
-                            updated.client_port,
-                        );
+                        if let Some(ap) = attr_proto {
+                            updated.process =
+                                attributor.resolve(ap, updated.client_ip, updated.client_port);
+                        }
                     }
                     let slot = self
                         .tracked_flows

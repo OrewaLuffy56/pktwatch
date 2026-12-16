@@ -3094,3 +3094,467 @@ fn phase2_ui_inspector_quick_filter_export_and_localhost_web_sse() {
         PcapReader::new(std::fs::File::open(pcap_files[0].path()).unwrap()).expect("pcap reader");
     assert!(reader.next_packet().transpose().unwrap().is_some());
 }
+
+fn make_udp_eth_frame(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp = build_udp_datagram(src_port, dst_port, payload);
+    let ip = build_ipv4_packet(src_ip, dst_ip, 17, &udp);
+    build_ethernet_frame([0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11], 0x0800, &ip)
+}
+
+fn encrypt_quic_initial(
+    version: u32,
+    dcid: &[u8],
+    scid: &[u8],
+    pn: u32,
+    pn_len: usize,
+    frames: &[u8],
+    pad_to: usize,
+) -> Vec<u8> {
+    use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+    use aes::Aes128;
+    use aes_gcm::{aead::Aead, aead::Payload, Aes128Gcm};
+    use pktwatch::decode::quic::{derive_client_initial_keys, encode_varint, QUIC_VERSION_2};
+
+    let keys = derive_client_initial_keys(version, dcid).expect("quic keys");
+    let initial_bits = if version == QUIC_VERSION_2 {
+        0b01
+    } else {
+        0b00
+    };
+    let pn_len = pn_len.clamp(1, 4);
+    let mut out = vec![0xc0 | (initial_bits << 4) | ((pn_len as u8) - 1)];
+    out.extend_from_slice(&version.to_be_bytes());
+    out.push(dcid.len() as u8);
+    out.extend_from_slice(dcid);
+    out.push(scid.len() as u8);
+    out.extend_from_slice(scid);
+    encode_varint(0, &mut out).expect("token len");
+
+    let mut plaintext = frames.to_vec();
+    let min_pt = 4usize.saturating_sub(pn_len);
+    if plaintext.len() < min_pt {
+        plaintext.resize(min_pt, 0x00);
+    }
+    let mut tmp_len = Vec::new();
+    let est_len = pn_len + plaintext.len() + 16;
+    encode_varint(est_len as u64, &mut tmp_len).expect("len varint");
+    let cur_total = out.len() + tmp_len.len() + est_len;
+    if pad_to > cur_total {
+        plaintext.resize(plaintext.len() + (pad_to - cur_total), 0x00);
+    }
+    let payload_len = pn_len + plaintext.len() + 16;
+    encode_varint(payload_len as u64, &mut out).expect("payload len");
+    let pn_offset = out.len();
+
+    let pn_be = pn.to_be_bytes();
+    out.extend_from_slice(&pn_be[4 - pn_len..4]);
+    let payload_start = out.len();
+    let aad = out[..payload_start].to_vec();
+
+    let mut nonce = keys.iv;
+    let pn_u64 = u64::from(pn).to_be_bytes();
+    for i in 0..8 {
+        nonce[4 + i] ^= pn_u64[i];
+    }
+
+    let ct = Aes128Gcm::new_from_slice(&keys.key)
+        .expect("gcm")
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .expect("encrypt");
+    out.extend_from_slice(&ct);
+
+    let mut sample_block = GenericArray::clone_from_slice(&out[pn_offset + 4..pn_offset + 20]);
+    Aes128::new_from_slice(&keys.hp)
+        .expect("hp")
+        .encrypt_block(&mut sample_block);
+    let mask = sample_block.as_slice();
+    out[0] ^= mask[0] & 0x0f;
+    for i in 0..pn_len {
+        out[pn_offset + i] ^= mask[1 + i];
+    }
+    out
+}
+
+fn build_crypto_frame(offset: u64, data: &[u8]) -> Vec<u8> {
+    use pktwatch::decode::quic::encode_varint;
+    let mut f = vec![0x06];
+    encode_varint(offset, &mut f).expect("off");
+    encode_varint(data.len() as u64, &mut f).expect("len");
+    f.extend_from_slice(data);
+    f
+}
+
+fn build_synthetic_asn_mmdb_bytes(asn: u32, org: &str) -> Vec<u8> {
+    fn ctrl(t: u8, sz: usize) -> Vec<u8> {
+        if sz < 29 {
+            vec![(t << 5) | (sz as u8)]
+        } else {
+            vec![(t << 5) | 29, (sz - 29) as u8]
+        }
+    }
+    fn m_str(s: &str) -> Vec<u8> {
+        let mut o = ctrl(2, s.len());
+        o.extend_from_slice(s.as_bytes());
+        o
+    }
+    fn m_u32(v: u32) -> Vec<u8> {
+        let b = v.to_be_bytes();
+        let tr: Vec<u8> = b.iter().copied().skip_while(|&x| x == 0).collect();
+        let mut o = ctrl(6, tr.len());
+        o.extend_from_slice(&tr);
+        o
+    }
+    fn m_u16(v: u16) -> Vec<u8> {
+        let b = v.to_be_bytes();
+        let tr: Vec<u8> = b.iter().copied().skip_while(|&x| x == 0).collect();
+        let mut o = ctrl(5, tr.len());
+        o.extend_from_slice(&tr);
+        o
+    }
+
+    let mut out = Vec::new();
+    let rec = 17u32.to_be_bytes();
+    out.extend_from_slice(&rec[1..4]);
+    out.extend_from_slice(&rec[1..4]);
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&ctrl(7, 2));
+    out.extend_from_slice(&m_str("autonomous_system_number"));
+    out.extend_from_slice(&m_u32(asn));
+    out.extend_from_slice(&m_str("autonomous_system_organization"));
+    out.extend_from_slice(&m_str(org));
+    out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    out.extend_from_slice(&ctrl(7, 9));
+    out.extend_from_slice(&m_str("binary_format_major_version"));
+    out.extend_from_slice(&m_u16(2));
+    out.extend_from_slice(&m_str("binary_format_minor_version"));
+    out.extend_from_slice(&m_u16(0));
+    out.extend_from_slice(&m_str("build_epoch"));
+    out.extend_from_slice(&[0x01, 1, 1]);
+    out.extend_from_slice(&m_str("database_type"));
+    out.extend_from_slice(&m_str("GeoLite2-ASN"));
+    out.extend_from_slice(&m_str("description"));
+    out.extend_from_slice(&ctrl(7, 0));
+    out.extend_from_slice(&m_str("ip_version"));
+    out.extend_from_slice(&m_u16(4));
+    out.extend_from_slice(&m_str("languages"));
+    out.extend_from_slice(&[0x00, 4]); // array(0)
+    out.extend_from_slice(&m_str("node_count"));
+    out.extend_from_slice(&m_u32(1));
+    out.extend_from_slice(&m_str("record_size"));
+    out.extend_from_slice(&m_u16(24));
+    out
+}
+
+#[test]
+fn phase3_quic_v1_v2_initial_fragmented_crypto_sni_h3_ja4_pqc_pending_and_mmdb() {
+    use pktwatch::decode::quic::{QUIC_VERSION_1, QUIC_VERSION_2};
+
+    let dir = TempDir::new().expect("tempdir");
+    let mmdb_path = dir.path().join("test-asn.mmdb");
+    std::fs::write(&mmdb_path, build_synthetic_asn_mmdb_bytes(13335, "TestNet"))
+        .expect("write mmdb");
+
+    let client_ip = Ipv4Addr::new(10, 66, 0, 15);
+    let cf_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let gg_ip = Ipv4Addr::new(8, 8, 8, 8);
+
+    // Strip 5-byte TLS record header `[..5]` because QUIC CRYPTO frames carry bare TLS handshake bytes!
+    let ch_v2_rec = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301, 0x1302],
+        extensions: vec![
+            TlsExtSpec::Sni("quic-v2.example.org".to_string()),
+            TlsExtSpec::Alpn(vec![b"h3".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768, 0x001D]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403, 0x0804]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 64)]),
+        ],
+    });
+    let bare_ch_v2 = &ch_v2_rec[5..];
+    let split = bare_ch_v2.len() / 2;
+
+    let ch_v1_rec = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("quic-v1.example.org".to_string()),
+            TlsExtSpec::Alpn(vec![b"h3".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![0x001D]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403]),
+            TlsExtSpec::KeyShare(vec![(0x001D, 32)]),
+        ],
+    });
+    let bare_ch_v1 = &ch_v1_rec[5..];
+
+    let dcid_v2 = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let dcid_v1 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+    // Deliver QUIC v2 CRYPTO chunks out of order (chunk2 first, then chunk1), plus Retry (0b00) and VersionNeg!
+    let v2_chunk2 = build_crypto_frame(split as u64, &bare_ch_v2[split..]);
+    let v2_chunk1 = build_crypto_frame(0, &bare_ch_v2[..split]);
+    let q_v2_pkt1 = encrypt_quic_initial(QUIC_VERSION_2, &dcid_v2, b"", 0, 2, &v2_chunk2, 1200);
+    let q_v2_pkt2 = encrypt_quic_initial(QUIC_VERSION_2, &dcid_v2, b"", 1, 2, &v2_chunk1, 1200);
+    let q_v1_pkt = encrypt_quic_initial(
+        QUIC_VERSION_1,
+        &dcid_v1,
+        b"",
+        0,
+        1,
+        &build_crypto_frame(0, bare_ch_v1),
+        1200,
+    );
+
+    // QUIC v2 Retry has type bits 0b00 (`0xc0`) and MUST NOT be parsed as Initial!
+    let mut v2_retry = vec![0xc0, 0x6b, 0x33, 0x43, 0xcf, 8];
+    v2_retry.extend_from_slice(&dcid_v2);
+    v2_retry.push(0);
+    v2_retry.extend_from_slice(&[0x5a; 24]);
+
+    let vn_pkt = vec![
+        0x80, 0, 0, 0, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf,
+    ];
+
+    let frames = vec![
+        (
+            1_000_000_000,
+            make_udp_eth_frame(client_ip, cf_ip, 44100, 443, &q_v2_pkt1),
+        ),
+        (
+            1_005_000_000,
+            make_udp_eth_frame(cf_ip, client_ip, 443, 44100, &v2_retry),
+        ),
+        (
+            1_010_000_000,
+            make_udp_eth_frame(client_ip, cf_ip, 44100, 443, &q_v2_pkt2),
+        ),
+        (
+            1_020_000_000,
+            make_udp_eth_frame(cf_ip, client_ip, 443, 44100, &vn_pkt),
+        ),
+        (
+            1_030_000_000,
+            make_udp_eth_frame(client_ip, gg_ip, 44101, 443, &q_v1_pkt),
+        ),
+    ];
+
+    let pcap_path = dir.path().join("quic_v1_v2.pcap");
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+    let source = OfflinePcapSource::from_path(&pcap_path).expect("open");
+
+    let (ui_tx, ui_rx) = bounded(16);
+    let report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: false,
+            mmdb_paths: vec![mmdb_path],
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("quic pipeline");
+
+    assert_eq!(report.pqc_summary.total_sessions, 2);
+    assert_eq!(
+        report.pqc_summary.pending, 2,
+        "passive QUIC ClientHello sessions must record PQC status as Pending"
+    );
+
+    let v2_tls = report
+        .tls_sessions
+        .iter()
+        .find(|s| s.sni.as_deref() == Some("quic-v2.example.org"))
+        .expect("QUIC v2 session");
+    assert_eq!(v2_tls.status, PqcAuditStatus::Pending);
+    let ja4_v2 = v2_tls.ja4.as_deref().expect("JA4 v2");
+    assert!(
+        ja4_v2.starts_with("q13d") && ja4_v2.contains("h3_"),
+        "expected QUIC TLS 1.3 h3 JA4 starting with q13d, got {ja4_v2}"
+    );
+
+    let v1_tls = report
+        .tls_sessions
+        .iter()
+        .find(|s| s.sni.as_deref() == Some("quic-v1.example.org"))
+        .expect("QUIC v1 session");
+    assert_eq!(v1_tls.status, PqcAuditStatus::Pending);
+    assert!(v1_tls.ja4.as_deref().unwrap_or("").starts_with("q13d"));
+
+    let mut snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        snap = Some(s);
+    }
+    let snap = snap.expect("ui snapshot");
+
+    let flow_v2 = snap
+        .flows
+        .iter()
+        .find(|f| f.server_ip == IpAddr::V4(cf_ip) && f.client_port == 44100)
+        .expect("QUIC v2 flow");
+    assert_eq!(flow_v2.proto, "QUIC");
+    assert_eq!(flow_v2.service_name.as_deref(), Some("https/quic"));
+    assert_eq!(flow_v2.asn_info.as_deref(), Some("AS13335 TestNet"));
+    assert_eq!(flow_v2.sni.as_deref(), Some("quic-v2.example.org"));
+
+    let pkt_v2_row = snap
+        .packets
+        .iter()
+        .find(|p| p.proto == "QUIC" && p.info.contains("quic-v2.example.org"))
+        .expect("QUIC v2 completing ClientHello packet row");
+    assert!(pkt_v2_row
+        .layers
+        .iter()
+        .any(|l| l.title.contains("QUIC v2")));
+    assert!(pkt_v2_row
+        .layers
+        .iter()
+        .flat_map(|l| l.fields.iter())
+        .any(|f| f.name == "IANA Service" && f.value == "https/quic"));
+}
+
+#[test]
+fn phase3_tcp_ewma_rtt_jitter_zero_window_and_corrupt_mmdb_resilience() {
+    let dir = TempDir::new().expect("tempdir");
+    let bad_mmdb = dir.path().join("bad.mmdb");
+    std::fs::write(&bad_mmdb, b"corrupted").expect("write bad mmdb");
+    let missing_mmdb = dir.path().join("missing.mmdb");
+
+    let client_ip = Ipv4Addr::new(10, 99, 0, 5);
+    let server_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let c_port = 55001;
+    let s_port = 443;
+
+    // Sample 1: SYN (t=1.000s) -> SYN-ACK (t=1.010s) => RTT sample = 10ms
+    // Sample 2: C2S HTTP/data (t=1.020s) -> S2C ACK (t=1.050s) => RTT sample = 30ms -> positive jitter!
+    // Also include a ZeroWindow frame cleanly.
+    let frames = vec![
+        (
+            1_000_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1000,
+                    ack: 0,
+                    flags: 0x02, // SYN
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        (
+            1_010_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2000,
+                    ack: 1001,
+                    flags: 0x12, // SYN-ACK (sample1 = 10ms)
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        (
+            1_020_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1001,
+                    ack: 2001,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            ),
+        ),
+        (
+            1_050_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2001,
+                    ack: 1028, // acknowledges all 27 data bytes (sample2 = 30ms!)
+                    flags: 0x10,
+                    window: 0, // ZeroWindow too!
+                },
+                &[],
+            ),
+        ),
+    ];
+
+    let pcap_path = dir.path().join("ewma_jitter.pcap");
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+    let source = OfflinePcapSource::from_path(&pcap_path).expect("open");
+
+    let (ui_tx, ui_rx) = bounded(16);
+    let _report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: false,
+            mmdb_paths: vec![missing_mmdb, bad_mmdb],
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("resilient pipeline despite missing/corrupt MMDB");
+
+    let mut snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        snap = Some(s);
+    }
+    let snap = snap.expect("snapshot");
+    let flow = snap
+        .flows
+        .iter()
+        .find(|f| f.client_port == c_port && f.server_port == s_port)
+        .expect("flow");
+    assert_eq!(flow.service_name.as_deref(), Some("https"));
+    assert_eq!(flow.zero_window_stalls, 1);
+    // Initial handshake RTT = 10ms = 10_000_000ns
+    assert_eq!(flow.rtt_ns, Some(10_000_000));
+    // EWMA: srtt = (7*10ms + 30ms)/8 = 12.5ms = 12_500_000ns
+    assert_eq!(flow.srtt_ns, Some(12_500_000));
+    // Jitter: rttvar = (3*0 + |30ms - 10ms|)/4 = 5ms = 5_000_000ns
+    assert_eq!(flow.rtt_jitter_ns, Some(5_000_000));
+
+    let mut app = AppState::new(snap, None);
+    app.active_tab = Tab::Flows;
+    let mut term = Terminal::new(TestBackend::new(140, 35)).expect("tb");
+    term.draw(|f| render(f, &mut app))
+        .expect("render flows with jitter");
+}
