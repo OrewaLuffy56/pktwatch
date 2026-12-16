@@ -34,7 +34,22 @@
 
 **Wireshark is a forensic microscope** for zooming into individual packets by hand after something already went wrong. **`pktwatch` is a 24/7 security radar and network dashcam**: it watches live traffic (or replays `.pcap` / `.pcapng` files) inside hard memory caps, automatically flags scans, cleartext passwords, C2 beacons, and weak/non-quantum encryption, links alerts to the local Linux process, and saves a clean 40-second `.pcap` clip (`30s` before + `10s` after each incident) so you never lose the evidence.
 
-Built from the ground up with **zero-panic parsing** (no `.unwrap()`, `.expect()`, or unchecked slice indexing on packet bytes), `pktwatch` runs comfortably over SSH, inside headless pipelines, or as a `btop`-style 5-tab terminal dashboard.
+Built from the ground up with **zero-panic parsing** (no `.unwrap()`, `.expect()`, or unchecked slice indexing on packet bytes), `pktwatch` runs comfortably over SSH, inside headless pipelines (`--headless` + optional `--web`), or as an interactive `btop`-style 5-tab + 5-mode Packet Inspector dashboard across **Linux, macOS, and Windows**.
+
+---
+
+## What's New in `v0.2.0`
+
+- **Zero-Friction Startup & Shorthand:** Run bare `pktwatch` for a live interactive **Interface Picker** (with packet-rate sparklines), `pktwatch dump.pcap` for instant offline replay, `pktwatch --auto` to jump straight to the primary active interface, `-i wlan0 -i tailscale0` for timestamp-merged **multi-interface live capture** (with automatic mixed-LinkType `.pcapng` evidence slicing), and `pktwatch doctor` for per-OS capability / Npcap / Graphviz / MMDB diagnostics.
+- **5-Mode Packet & Flow Inspector (`Enter` or click):**
+  - **`[1] Tree Structure`:** Collapsible protocol tree down to **individual fields** synchronized with exact wire offsets in the Hex/ASCII pane (or safely tagged `[reassembled stream]` when L7 spans multiple TCP segments).
+  - **`[2] Graphical Structure`:** Braille `Canvas` node-link topology (`PID -> NIC -> Gateway -> Remote/ASN`), live `Sparkline`, and protocol `BarChart`.
+  - **`[3] DOT Graph`:** Strictly escaped Graphviz `digraph` (`y` OSC 52 / clipboard copy, `s` save `.dot`, `g` render SVG via `dot -Tsvg`).
+  - **`[4] Packet Travel`:** Spatial hop path (`PID -> NIC -> Gateway -> Passive TTL Hops -> Remote/ASN/Geo` + opt-in `--enable-active-probes` traceroute in live mode) + temporal swimlane ladder (`SYN`, `SYN|ACK`, `TLS`, `RETRANS`, `ZERO-WIN`, RTT/jitter).
+  - **`[5] Follow Stream`:** Reassembled bidirectional in-order TCP/UDP transcript (`C2S` vs `S2C`, `m` UTF-8/ASCII/Hex toggle, `/` stream search, `s` save to file).
+- **Localhost `--web` / `--web-port` Live Dashboard:** Self-contained embedded HTML/SVG/SSE UI served on `127.0.0.1:7878` (works in both TUI and `--headless` mode).
+- **QUIC v1 & v2 Initial PQC/JA4 Dissection:** Pure-Rust RFC 9001 (`0x00000001`) & RFC 9369 (`0x6b3343cf`) Initial decryption, AES-128-ECB header-protection removal, out-of-order `CRYPTO` reassembly, bare-handshake TLS `ClientHello` SNI/`h3`/offered-groups/`q13d...` JA4 extraction (`PENDING` passive PQC posture).
+- **Cross-Platform Process Attribution, GeoIP/ASN, IANA Services & RTT Jitter:** Native live socket attribution on Linux (`/proc`), macOS (`lsof` + `proc_pidpath`), and Windows (`iphlpapi` `GetExtendedTcpTable` + `QueryFullProcessImageNameW`), offline IANA service mapping + bounded `--mmdb` `.mmdb` lookup cache (`10k` IPs), and RFC 6298 EWMA RTT + sample variance (`rtt_jitter_ns`) & TCP `ZeroWindow` stall tracking.
 
 ---
 
@@ -48,8 +63,8 @@ Built from the ground up with **zero-panic parsing** (no `.unwrap()`, `.expect()
 | **Incident Storyboard Correlation** | Auto-links `PID -> DNS -> TLS/JA4/PQC -> Metrics -> Evidence PCAP` in one line | Manual cross-referencing across Follow Stream / Conversations |
 | **Black Box Evidence Slicer** | Auto-carves `evidence/alert_*.pcap` (`30s` pre + `10s` post) per alert `>= WARN` | Manual ring-buffer save or export |
 | **SSH / Headless Usability** | Native Ratatui TUI + `--headless` JSON/SQLite WAL/JSONL/Webhook mode | Desktop GUI (Qt); `tshark` has no interactive dashboard |
-| **Protocol Breadth** | Focused security stack (Ethernet/SLL/RawIP, ARP, TCP/UDP/ICMP, DNS, HTTP/1.x, FTP, TLS) | `3,000+` dissectors for every legacy & niche protocol |
-| **Manual Decryption / Deep Forensics** | Passive metadata + Hex/ASCII payload inspector | Full `SSLKEYLOGFILE` decryption, TCP graphs, deep field editing |
+| **Protocol Breadth** | Focused security stack (Ethernet/SLL/RawIP, ARP, TCP/UDP/ICMP, DNS, HTTP/1.x, FTP, TLS 1.2/1.3, QUIC v1/v2 Initial) | `3,000+` dissectors for every legacy & niche protocol |
+| **Manual Decryption / Deep Forensics** | Passive metadata, QUIC Initial decryption, Field-level Hex/ASCII, Spatial/Temporal Travel & Follow Stream | Full `SSLKEYLOGFILE` decryption, TCP graphs, deep field editing |
 
 - **Use `pktwatch` when** you want continuous monitoring over SSH, automated alerting without alert storms, CI/CD Post-Quantum TLS audits (`--fail-on-classical`), or self-contained incident evidence clips.
 - **Use Wireshark when** you need to decrypt TLS payloads with `SSLKEYLOGFILE` or dissect esoteric industrial, VoIP, or proprietary protocols.
@@ -63,7 +78,7 @@ Built from the ground up with **zero-panic parsing** (no `.unwrap()`, `.expect()
 - **JA4 TLS Fingerprinting:** Unlike older MD5-based JA3 hashes (which broke whenever browsers randomized TLS extensions or GREASE bytes), FoxIO's **JA4** sorts extensions, ignores RFC 8701 GREASE noise, and builds a readable `t13d..._cipherhash_exthash` fingerprint that identifies malware and client libraries reliably.
 - **C2 Beaconing & Jitter Scoring:** Malware implants often "phone home" on a steady timer (e.g., every `10s ± 10%` with fixed-size packets). `pktwatch` measures timing regularity (`CV_t`) and payload-size consistency (`CV_s`) across outbound bursts (`>= 8` samples over `>= 30s`) to produce a `0.00–1.00` beacon confidence score.
 - **"Black Box" Auto-Trigger Evidence Slicer:** Just like a car dashcam overwrites old footage until a crash happens, `pktwatch` keeps the last `60s` (or `50 MiB`) of raw frames in RAM and automatically writes a valid `.pcap` (`30s` before + `10s` after) whenever a `WARN` or `CRIT` alert fires.
-- **Incident Storyboards & Linux `/proc` Process Attribution:** Instead of showing isolated alerts, `pktwatch` weaves what happened into a single timeline—linking the live Linux PID/binary (via `/proc/net/{tcp,tcp6,udp,udp6}` and `/proc/<pid>/fd`, returning `-` gracefully on non-Linux OSes or offline PCAPs), prior DNS query, TLS SNI/JA4/PQC status, and the saved `.pcap` file.
+- **Incident Storyboards & Cross-Platform Process Attribution:** Instead of showing isolated alerts, `pktwatch` weaves what happened into a single timeline—linking the live PID/binary (Linux `/proc`, macOS `lsof`/`proc_pidpath`, Windows `iphlpapi` IP Helper, gracefully showing `-` on insufficient permissions or offline PCAPs), prior DNS query, TLS/QUIC SNI/JA4/PQC status, ASN/GeoIP enrichment, and the saved `.pcap`/`.pcapng` evidence clip.
 
 ---
 
@@ -71,20 +86,20 @@ Built from the ground up with **zero-panic parsing** (no `.unwrap()`, `.expect()
 
 ```mermaid
 flowchart LR
-    CAP["Capture Thread (pktwatch-capture)<br/>LivePcapSource (libpcap+BPF) / OfflinePcapSource"]
+    CAP["Capture Thread(s)<br/>LivePcapSource (multi -i merge) / OfflinePcapSource (PCAP/PCAPNG)"]
     CH1(["bounded(8192) crossbeam-channel<br/>+ AtomicU64 dropped_packets"])
     subgraph AN["Analyzer Thread (pktwatch-analyzer)"]
         direction TB
-        RB["RingBuffer (60s / 50 MiB) + EvidenceSlicer"]
-        DEC["L2-L4 Dissector + TcpReassembler (16 KiB/dir, SYN RTT)<br/>DNS · HTTP/1.x · FTP · TLS 1.2/1.3 · JA4 · RFC 10024 PQC"]
+        RB["RingBuffer (60s / 50 MiB) + EvidenceSlicer (PCAP & mixed-LinkType PCAPNG)"]
+        DEC["L2-L4 Dissector + TcpReassembler (EWMA RTT, Jitter, ZeroWin)<br/>DNS · HTTP/1.x · FTP · TLS 1.2/1.3 · QUIC v1/v2 Initial · JA4 · RFC 10024 PQC · IANA/MMDB"]
         DET["RuleEngine + BeaconTracker + AlertEngine (30s cooldown)"]
-        COR["ProcessAttributor (/proc or Noop) + CorrelationHub -> Storyboards"]
+        COR["ProcessAttributor (Linux/macOS/Windows or Noop) + CorrelationHub (Streams/Swimlanes/DOT)"]
         RB --> DEC --> DET --> COR
     end
     CH2(["bounded(4096) SinkCommand"])
     ST["Storage Thread (pktwatch-storage)<br/>500ms Batched SQLite WAL · JSONL · Async Webhook"]
-    CH3(["bounded(4) UiSnapshot"])
-    TUI["Ratatui 5-Tab TUI (Main Thread)<br/>Packets · Alerts · Flows · PQC · Beacons"]
+    CH3(["bounded UiSnapshot + 127.0.0.1 --web SSE"])
+    TUI["Ratatui TUI (Picker · 5-Tab Dashboard · 5-Mode Inspector) + Localhost Web UI"]
 
     CAP --> CH1 --> AN
     AN --> CH2 --> ST
@@ -109,9 +124,26 @@ flowchart LR
 
 | Feature | Linux | macOS | Windows |
 |---|---|---|---|
-| **Offline Replay, `pqc-report`, Storyboards & 5-Tab TUI** | Full (`--no-default-features` or default) | Full (`--no-default-features` or default) | Full (`--no-default-features` or default) |
-| **Live Packet Capture (`pktwatch live`)** | Full (`libpcap` + optional `setcap` non-root) | Full (built-in `libpcap` or Homebrew; root/BPF perms) | Full (via Npcap + Npcap SDK `wpcap.lib`) |
-| **Local Process Attribution (`PID / Exe`)** | Live mode via `/proc` (`Noop` on replay) | Gracefully displays `-` (`NoopAttributor`) | Gracefully displays `-` (`NoopAttributor`) |
+| **Offline Replay, `pqc-report`, Inspector, Web UI & Storyboards** | Full (`--no-default-features` or default) | Full (`--no-default-features` or default) | Full (`--no-default-features` or default; delay-loaded Npcap) |
+| **Live Packet Capture (`pktwatch`, `pktwatch live`, `--auto`)** | Full (`libpcap` + `setcap` non-root) | Full (system `libpcap` + ChmodBPF / root) | Full (Npcap runtime + `/DELAYLOAD:wpcap.dll`) |
+| **Live Local Process Attribution (`PID / Exe`)** | `/proc` (`Noop` on replay) | `lsof` + `proc_pidpath` (`Noop` on replay) | `iphlpapi` TCP/UDP PID tables + `QueryFullProcessImageNameW` (`Noop` on replay) |
+
+### Quick Install Prebuilt Binaries (SHA256 Verified)
+
+- **Linux (`x86_64` / `aarch64`) & macOS (`arm64` / `x86_64`):**
+  ```sh
+  curl -fsSL https://github.com/OrewaLuffy56/pktwatch/releases/latest/download/install.sh | sh
+  ```
+- **Windows (`x86_64` PowerShell):**
+  ```powershell
+  irm https://github.com/OrewaLuffy56/pktwatch/releases/latest/download/install.ps1 | iex
+  ```
+  Both installers automatically detect your OS/architecture, verify the release `SHA256SUMS.txt` digest before extracting, install `pktwatch`, and print platform-specific capture setup steps (`setcap` on Linux, Npcap on Windows). Verify readiness anytime with:
+  ```bash
+  pktwatch doctor
+  ```
+
+### Build from Source
 
 Clone the repository first on any platform:
 
@@ -167,7 +199,7 @@ cargo build --release
 cargo build --release --no-default-features
 ```
 
-> Note: Linux `/proc` process attribution is not available on macOS; `pktwatch` cleanly falls back to `NoopAttributor` and displays `-` in the `PID / Exe` column without errors.
+> Live attribution uses `lsof` and `libproc` (`proc_pidpath`) with a 2s TTL cache and gracefully displays `-` on permission-restricted PIDs or offline PCAPs.
 
 ### Windows (Native Offline + Npcap Live Capture)
 
@@ -199,32 +231,32 @@ cargo build --release --no-default-features
      .\target\release\pktwatch.exe live -i '\Device\NPF_{YOUR-ADAPTER-GUID}' --config config\rules.example.toml
      ```
 
-> Note: Linux `/proc` process attribution is unavailable on Windows and gracefully falls back to `-` without errors.
+> Release Windows builds link with `/DELAYLOAD:wpcap.dll -C link-arg=delayimp.lib`, and `pktwatch` safely checks `C:\Windows\System32\Npcap\wpcap.dll` via `SetDllDirectoryW` before invoking `pcap` APIs so `pktwatch doctor` and offline `.pcap` replay work smoothly even when Npcap is not yet installed. Live process attribution uses Windows IP Helper (`GetExtendedTcpTable` / `GetExtendedUdpTable`) and gracefully falls back to `-` when permissions or offline replay forbid resolution.
 
 ---
 
 ## Your First 5 Minutes with `pktwatch`
 
-### 1. Find Your Network Interface
-
-- **Linux:**
-  ```bash
-  ip -br link show up
-  ```
-- **Windows (PowerShell):**
-  ```powershell
-  Get-NetAdapter | Select-Object Name, InterfaceGuid
-  ```
-
-### 2. Start Live Capture
-
-Replace `<iface>` with your active interface (on Linux, use `-i any` or `-i lo` if you want to include loopback tests):
+### 1. Run Diagnostics & Start Zero-Config Live Capture
 
 ```bash
-./target/release/pktwatch live -i <iface> --config config/rules.example.toml
+# Check OS capabilities / Npcap / /dev/bpf / Graphviz dot / MMDB paths
+pktwatch doctor
+
+# Open interactive Interface Picker with live packet-rate sparklines
+pktwatch
+
+# Jump directly to your primary active interface
+pktwatch --auto
+
+# Capture across multiple interfaces simultaneously (timestamp-merged)
+pktwatch live -i wlan0 -i tailscale0 --config config/rules.example.toml
+
+# Offline replay shorthand + localhost Web UI + offline GeoIP/ASN enrichment
+pktwatch dump.pcap --web --web-port 7878 --mmdb GeoLite2-ASN.mmdb --mmdb GeoLite2-City.mmdb
 ```
 
-### 3. Generate 3 Safe Test Signals in a Second Terminal
+### 2. Inspect Live Traffic & Generate 3 Safe Test Signals in a Second Terminal
 
 ```bash
 # 1) Modern hybrid PQC TLS 1.3 -> Watch Tab 1, Tab 3 (Flows), and Tab 4 (PQC_PROTECTED)
@@ -252,46 +284,60 @@ Press `q` to quit cleanly, then inspect the clipped `.pcap` in `pktwatch` itself
 ## CLI Reference
 
 <details>
-<summary><strong>Complete Subcommand & Flag Tables (click to expand)</strong></summary>
+<summary><strong>Complete Global Flags, Shorthands &amp; Subcommand Tables (click to expand)</strong></summary>
+
+### Shorthand &amp; Global Flags (`v0.2.0`)
+
+| Usage / Global Flag | Default | Description |
+|---|---|---|
+| `pktwatch` (no args) | Interactive Picker | Launches live Interface Picker (or offline help screen with `--no-default-features`) |
+| `pktwatch <FILE>` | Positional Replay | Opens offline `.pcap`/`.pcapng` replay TUI directly |
+| `pktwatch --auto` | Primary Active NIC | Skips picker and captures on the default-route active interface |
+| `--config <CONFIG>` | built-in defaults | Global TOML rule/threshold/`[enrich]` configuration path |
+| `--filter <FILTER>` | *(none)* | Global initial display filter expression (`ip==...`, `proto==...`, etc.) |
+| `--mmdb <MMDB>` | *(none, repeatable)* | Path to local MaxMind `.mmdb` database (ASN / City / Country), bounded `10k`-IP cache |
+| `--web` | `false` | Start embedded localhost HTTP + SSE dashboard |
+| `--web-port <PORT>` | `7878` | Port on `127.0.0.1` for `--web` (works in both TUI and `--headless` mode) |
+| `--enable-active-probes` | `false` | Opt-in bounded non-blocking traceroute/tracert inside Inspector `[4]` during live mode |
+| `pktwatch --version` | `0.2.0` | Print binary version (`0.2.0`) |
+
+### `pktwatch doctor`
+
+Runs OS-specific readiness diagnostics without crashing when capture drivers/permissions are missing: Linux `CapEff` (`CAP_NET_RAW`/`CAP_NET_ADMIN` + exact `setcap` fix command), macOS `/dev/bpf*`, Windows `Npcap\wpcap.dll` guard hints, `--no-default-features` build note, `dot -V` Graphviz SVG export readiness, and `--mmdb` / `[enrich].mmdb_paths` checks.
 
 ### `pktwatch live`
 
-Capture live traffic from a network interface (launches the 5-tab TUI unless `--headless` is set).
+Capture live traffic from one or more network interfaces (`-i wlan0 -i tailscale0`), merging frames monotonically across interfaces.
 
 | Flag | Default | Description |
 |---|---|---|
-| `-i, --interface <INTERFACE>` | *(required)* | Network interface name (e.g., `eth0`, `any`, `\Device\NPF_{GUID}`) |
+| `-i, --interface <INTERFACE>` | `(repeatable)` | Network interface name (e.g., `eth0`, `wlan0`, `\Device\NPF_{GUID}`); repeat for multi-interface capture |
 | `--bpf <BPF>` | *(none)* | Kernel-level BPF pre-filter (e.g., `"tcp or udp or arp"`) |
-| `--config <CONFIG>` | built-in defaults | Path to TOML rule/threshold configuration file |
-| `--headless` | `false` | Run without TUI and print alert summary on stop |
+| `--headless` | `false` | Run without TUI and print alert summary on stop (compatible with `--web`) |
 | `--db <DB>` | `pktwatch.db` | SQLite WAL database path (`500ms` batched commits) |
 | `--jsonl <JSONL>` | *(none)* | Optional structured JSONL alert/event output path |
-| `--evidence-dir <EVIDENCE_DIR>` | `./evidence` | Directory for auto-sliced `alert_*.pcap` evidence clips |
-| `--filter <FILTER>` | *(none)* | Initial display filter expression |
+| `--evidence-dir <EVIDENCE_DIR>` | `./evidence` | Directory for auto-sliced `alert_*.pcap` / mixed-LinkType `.pcapng` clips |
 
 ### `pktwatch replay`
 
-Replay an offline `.pcap` or `.pcapng` file (in TUI mode, stays open after PCAP EOF until `q` or `Ctrl+C`).
+Replay an offline `.pcap` or `.pcapng` file (also available directly via `pktwatch <FILE>`).
 
 | Flag | Default | Description |
 |---|---|---|
 | `<FILE>` | *(required)* | Input `.pcap` or `.pcapng` path |
-| `--config <CONFIG>` | built-in defaults | Path to TOML rule/threshold configuration file |
 | `--headless` | `false` | Run without TUI, print summary, and exit on EOF |
 | `--json-out <JSON_OUT>` | *(none)* | Write full JSON `FullPipelineReport` to file |
 | `--db <DB>` | *(none)* | Optional SQLite WAL database path |
 | `--jsonl <JSONL>` | *(none)* | Optional structured JSONL output path |
-| `--evidence-dir <EVIDENCE_DIR>` | `./evidence` | Directory for auto-sliced `alert_*.pcap` evidence clips |
-| `--filter <FILTER>` | *(none)* | Initial display filter expression |
+| `--evidence-dir <EVIDENCE_DIR>` | `./evidence` | Directory for auto-sliced evidence clips |
 
 ### `pktwatch pqc-report`
 
-Audit a capture file's Post-Quantum TLS posture and print a per-session table.
+Audit a capture file's Post-Quantum TLS &amp; QUIC posture (`t13d...` TLS and `q13d...` QUIC `PENDING` sessions) and print a per-session table.
 
 | Flag | Default | Description |
 |---|---|---|
 | `<FILE>` | *(required)* | Input `.pcap` or `.pcapng` path |
-| `--config <CONFIG>` | built-in defaults | Path to TOML rule/threshold configuration file |
 | `--fail-on-classical` | `false` | Exit non-zero if any session has `PQC_DOWNGRADE`, `CLASSICAL_ONLY`, or `OBSOLETE_DRAFT_PQC` |
 
 </details>
@@ -334,22 +380,26 @@ The Ratatui TUI uses a Catppuccin Mocha dark RGB theme with a persistent header 
 | `INFO` | **Cyan** (`#89dceb`) | Informational findings (e.g., classical TLS 1.2 or baseline drift) |
 | `PENDING` | **Dim** (`#6c7086`) | `ClientHello` observed without `ServerHello` completion yet |
 
-### Complete Keyboard Shortcuts
+### Complete Keyboard & Mouse Shortcuts
 
-| Key | Action |
+| Input | Action |
 |---|---|
-| `1` – `5` | Jump directly to Tab 1–5 |
+| `1` – `5` / mouse click | Switch main tabs (Dashboard) or sub-tabs (`[1]` Tree .. `[5]` Stream inside Inspector) |
 | `Tab` / `Shift+Tab` | Cycle forward / backward through tabs |
-| `j` / `Down`, `k` / `Up` | Move selection down / up |
+| `j` / `Down`, `k` / `Up` / scroll wheel | Move row selection or tree/scroll position down / up |
 | `PageDown` / `PageUp` | Jump 10 rows down / up |
 | `g` / `Home`, `G` / `End` | Jump to first / last row |
-| `h` / `Left`, `l` / `Right` | Select protocol layer in Tab 1 tree (highlights matching bytes in Hex/ASCII pane) |
-| `/` | Edit live display filter (`Enter` apply, `Esc` cancel, `Backspace` delete, empty clears) |
-| `Enter` | Toggle/expand detail inspection on the active tab (layer expand in Tab 1; inspector panel in Tabs 2–5) |
-| `e` | Show / hide Tab 1 bottom dissection split pane |
+| `h` / `Left`, `l` / `Right` | Collapse/expand protocol layer in `[1] Tree` or navigate layer pane |
+| `Enter` / row click | Open the 5-mode **Packet &amp; Flow Inspector** (`Esc` returns to Dashboard) |
+| `/` | Focus live display filter (`Enter` apply keeping previous valid filter on syntax error, `Esc` cancel) or search stream in `[5]` |
+| `F` / right-click | Quick-filter packets/flows by the selected IP/port (`No-op` on non-IP rows) |
+| `x` / `E` | Non-blocking export of the selected flow/incident capture via `EvidenceSlicer` (`.pcap` or mixed-LinkType `.pcapng`) |
+| `y` / `s` / `g` (in `[3] DOT`) | Copy DOT via OSC 52 + system clipboard (`y`), save `.dot` file (`s`), or render `.svg` via `dot -Tsvg` (`g`) |
+| `m` / `s` (in `[5] Stream`) | Cycle `UTF-8` / `ASCII` / `Hex` stream transcript (`m`) or save stream file (`s`) |
+| `p` / `e` | Toggle Tab 1 inline detail split preview (Dashboard) or trigger gated active probe in `[4] Travel` (with `--enable-active-probes`) |
 | `s` | Toggle Tab 3 flow sort between `Bytes` and `Packets` |
-| `Space` | Pause / resume live packet scroll (header counters & rate sparkline continue updating) |
-| `q` or `Ctrl+C` | Set stop flag, flush storage & open evidence slices, restore terminal, and exit |
+| `Space` | Pause / resume live scroll (Dashboard) or toggle layer expansion (`[1] Tree`) / multi-select NIC (Picker) |
+| `q` or `Ctrl+C` | Cleanly shut down capture, `--web` server, storage sinks, and restore terminal (also panic-safe via `TerminalGuard`) |
 
 ### Live Display Filter Operators (`/` or `--filter`)
 
@@ -415,6 +465,15 @@ sqlite_batch_ms = 500
 webhook_url = "https://hooks.example.com/pktwatch"
 webhook_min_severity = "CRITICAL"
 ```
+
+### Configure Offline GeoIP/ASN `.mmdb` Enrichment
+
+```toml
+[enrich]
+mmdb_paths = ["/usr/share/GeoIP/GeoLite2-ASN.mmdb", "/usr/share/GeoIP/GeoLite2-City.mmdb"]
+```
+
+Or pass repeatable `--mmdb` flags on the CLI (zero network lookups; bounded `10,000`-IP cache).
 
 <details>
 <summary><strong>Full <code>config/rules.example.toml</code> Reference (click to expand)</strong></summary>
@@ -499,9 +558,9 @@ webhook_min_severity = "CRITICAL"
 
 </details>
 
-- **Why does `PID / Exe` show `-` on fast `curl` commands or on macOS/Windows?**
-  1. On **macOS and Windows**, `/proc` socket-to-PID attribution is Linux-only (`NoopAttributor` returns `None` cleanly).
-  2. On **Linux**, very short-lived commands like `curl` may close their ephemeral socket before `/proc/net/tcp` + `/proc/<pid>/fd` is scanned (cached with a `2s` TTL), or the socket may belong to another UID whose `/proc/<pid>/fd` directory is permission-restricted. Offline `replay` intentionally uses `NoopAttributor` so old PCAP ports are never misattributed to unrelated live host processes.
+- **Why does `PID / Exe` show `-` on fast processes or unprivileged sockets?**
+  1. On **Linux (`/proc`)**, **macOS (`lsof` + `proc_pidpath`)**, and **Windows (`iphlpapi` + `QueryFullProcessImageNameW`)**, short-lived ephemeral sockets may exit before the `2s` TTL cache refreshes, or sockets owned by another UID / `SYSTEM` account may deny inspection (`None` fallback without errors).
+  2. Offline `replay` intentionally uses `NoopAttributor` so old PCAP ports are never misattributed to unrelated live host processes.
 
 - **Why is Tab 4 (`PQC TLS Posture`) empty when monitoring an already-open connection?**
   TLS key-exchange groups and JA4 fingerprints are negotiated during the initial `ClientHello` / `ServerHello` handshake. Start a fresh HTTPS connection (`curl -sI --http1.1 https://cloudflare.com`) or bypass HTTP/2 connection reuse to observe the handshake.
