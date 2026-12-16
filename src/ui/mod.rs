@@ -5,7 +5,7 @@ pub mod web;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Stdout, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3479,7 +3479,7 @@ pub fn read_default_gateway_linux() -> Option<String> {
                 let flags = u32::from_str_radix(flags_str, 16).ok()?;
                 if (flags & 0x3) == 0x3 {
                     let word = u32::from_str_radix(gw_hex, 16).ok()?;
-                    let ip = Ipv4Addr::from(word.to_ne_bytes());
+                    let ip = std::net::Ipv4Addr::from(word.to_ne_bytes());
                     return Some(format!("{ip} via {iface}"));
                 }
             }
