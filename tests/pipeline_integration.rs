@@ -2639,7 +2639,10 @@ fn phase1_cli_version_doctor_and_feature_gate() {
         .expect("version");
     assert!(ver_out.status.success());
     let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
-    assert!(ver_stdout.contains("0.2.0"), "got version: {ver_stdout}");
+    assert!(
+        ver_stdout.contains(env!("CARGO_PKG_VERSION")),
+        "got version: {ver_stdout}"
+    );
 
     // 2. `doctor` runs cleanly and checks dot + mmdb
     let dir = TempDir::new().expect("tempdir");
@@ -2655,7 +2658,7 @@ fn phase1_cli_version_doctor_and_feature_gate() {
         String::from_utf8_lossy(&doc_out.stderr)
     );
     let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
-    assert!(doc_stdout.contains("pktwatch 0.2.0 doctor"));
+    assert!(doc_stdout.contains(concat!("pktwatch ", env!("CARGO_PKG_VERSION"), " doctor")));
     assert!(doc_stdout.contains("graphviz-dot"));
     assert!(doc_stdout.contains("test.mmdb"));
 
