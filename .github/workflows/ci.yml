@@ -37,7 +37,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: "v3-noinc-${{ runner.os }}"
+          prefix-key: "v4-noinc-${{ runner.os }}"
 
       - name: Install libpcap (Linux)
         if: runner.os == 'Linux'
@@ -77,21 +77,24 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           cargo test --lib
           $libExit = $LASTEXITCODE
-          $libExe = Get-ChildItem -Path 'target\debug\deps' -Filter 'pktwatch-*.exe' -File -ErrorAction SilentlyContinue |
+          $libExe = Get-ChildItem -Path 'target\debug' -Recurse -Filter 'pktwatch-*.exe' -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1 -ExpandProperty FullName
 
           cargo test --bins
           $binExit = $LASTEXITCODE
-          $binExe = Get-ChildItem -Path 'target\debug\deps' -Filter 'pktwatch-*.exe' -File -ErrorAction SilentlyContinue |
+          $binExe = Get-ChildItem -Path 'target\debug' -Recurse -Filter 'pktwatch-*.exe' -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1 -ExpandProperty FullName
 
           cargo test --test pipeline_integration -- --test-threads=1 --nocapture
           $intExit = $LASTEXITCODE
-          $intExe = Get-ChildItem -Path 'target\debug\deps' -Filter 'pipeline_integration-*.exe' -File -ErrorAction SilentlyContinue |
+          $intExe = Get-ChildItem -Path 'target\debug' -Recurse -Filter 'pipeline_integration-*.exe' -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1 -ExpandProperty FullName
+          if ($intExe) {
+            "WIN_DEFAULT_INT_EXE=$intExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
 
           if ($libExit -ne 0 -or $binExit -ne 0 -or $intExit -ne 0) {
             Write-Host "::warning::Windows tests failed (lib=$libExit, bin=$binExit, pipeline_integration=$intExit)"
@@ -181,3 +184,62 @@ jobs:
 
       - name: Build release
         run: cargo build --release
+
+      - name: Verify no vertdll.dll dependency (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
+          if (-not $dumpbin) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($vsPath) {
+                $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.DirectoryName -like '*\Hostx64\x64' } |
+                  Select-Object -First 1 -ExpandProperty FullName
+              }
+            }
+          }
+          if (-not $dumpbin) {
+            Write-Error "dumpbin.exe not found via PATH or vswhere"
+            exit 1
+          }
+
+          $relExe = 'target\release\pktwatch.exe'
+          if (-not (Test-Path -Path $relExe -PathType Leaf)) {
+            Write-Error "Release binary missing: $relExe"
+            exit 1
+          }
+
+          $newestIntExe = Get-ChildItem -Path 'target\debug' -Recurse -Filter 'pipeline_integration-*.exe' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          $intExe = if ($env:WIN_DEFAULT_INT_EXE -and (Test-Path -Path $env:WIN_DEFAULT_INT_EXE -PathType Leaf)) {
+            $env:WIN_DEFAULT_INT_EXE
+          } else {
+            $newestIntExe
+          }
+          if (-not $intExe) {
+            Write-Error "Integration test binary pipeline_integration-*.exe not found under target\debug"
+            exit 1
+          }
+
+          $failed = $false
+          foreach ($exe in @($relExe, $intExe)) {
+            Write-Host "=== dumpbin /dependents ($exe) ==="
+            $deps = & $dumpbin /dependents $exe 2>&1
+            $depsText = $deps | Out-String
+            Write-Host $depsText
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "dumpbin /dependents failed on $exe with exit $LASTEXITCODE"
+              $failed = $true
+              continue
+            }
+            if ([regex]::IsMatch($depsText, 'vertdll\.dll', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+              Write-Error "Forbidden dependency vertdll.dll detected in $exe"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
