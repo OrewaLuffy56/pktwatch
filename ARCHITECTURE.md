@@ -31,7 +31,7 @@
 |   2. EvidenceSlicer post-trigger feed (10s forward packet collection) |
 |   3. L2-L4 Dissector (etherparse: Eth=1, SLL=113, SLL2=276, Raw=101)  |
 |      + bounded ARP parser (EtherType 0x0806)                          |
-|   4. TcpReassembler (per-4-tuple, 10k flows, EWMA RTT/Jitter, ZeroWin)   |
+|   4. TcpReassembler (per-4-tuple, 10k flows, Outbound RTT/Jitter, Keep-Alive) |
 |   5. L7 & QUIC Decoders:                                              |
 |      - DNS (UDP/TCP 53, loop-safe RFC 1035 decompression + spans)      |
 |      - HTTP/1.x (request/response + Authorization Basic/Bearer + FTP) |
@@ -48,7 +48,7 @@
 |      - BeaconTracker (3-tuple C2 timing/size jitter scorer)           |
 |      - Deduplication & Cooldown (key=(rule_id, src_ip, dst_ip), 30s)  |
 |   7. CorrelationHub:                                                  |
-|      - Bounded DNS + TLS + Flow caches -> StoryboardBuilder           |
+|      - CorrelationHub: Bounded DNS/TLS/Flow caches, NetworkTopology, Storyboard|
 |      - New alert >= WARN -> EvidenceSlicer pre(30s)+post(10s) PCAP    |
 +----------------------------------+------------------------------------+
                                    |
@@ -108,7 +108,7 @@
 - `ProtocolAnalyzer` (`src/decode/analyzer.rs`), `QuicInitialTracker` (`src/decode/quic.rs`), & `IpEnricher` (`src/decode/enrich.rs`):
   - `QuicInitialTracker`: handles RFC 9000 varints & coalesced datagrams, ignores Version Negotiation (`0x00000000`), distinguishes QUIC v1 (`0x00000001`, Initial `0b00`) from QUIC v2 (`0x6b3343cf`, Initial `0b01` vs Retry `0b00`), derives `"client in"` keys with RFC 9001/9369 salts and `"tls13 "` labels, removes 5-byte AES-128-ECB header protection, decrypts via AES-128-GCM using header-unprotected AAD, reassembles OOO `CRYPTO` chunks (`<= 2,000` flows, `16 KiB` cap), and dispatches `parse_tls_bare_handshake_from_stream` -> `PqcAuditor::on_quic_client_hello` (`Pending` passive posture + `Ja4Protocol::Quic`).
   - `IpEnricher`: zero-network embedded IANA TCP/UDP service name lookup plus optional local `maxminddb::Reader` `.mmdb` lookup with bounded `10,000`-IP cache.
-  - `TcpReassembler` now records per-flow RFC 6298 EWMA RTT (`srtt_ns`), sample variance (`rtt_jitter_ns`), zero-window stalls, and contiguous in-order payload bytes captured prior to `consume()` for bidirectional `Follow Stream`.
+  - `TcpReassembler` records outbound-only RFC 6298 EWMA RTT (`srtt_ns`), sample variance (`rtt_jitter_ns`) authenticated from client `SYN`, verified `local_ips`, or port heuristics, non-anomalous 0-byte/1-byte TCP Keep-Alive probes + one-shot peer ACK replies (`[KEEP-ALIVE]`), zero-window stalls, and contiguous in-order payload bytes captured prior to `consume()` for bidirectional `Follow Stream`.
 
 ### 3.3 Detection, Deduplication & Beaconing (`src/detect/`)
 - `Config` / `RulesConfig` (`src/config.rs`): deserialized from `rules.toml` (thresholds, cooldown `30s`, `beacon.confidence_divisor = 12.0` default so 12 connections at `10s ± 10%` jitter clear `>= 0.75` and match Milestone 3 Test 4 while remaining configurable to `16.0`, watchlists, sensitive PQC domains, baseline learning window, webhook URL/min severity).
@@ -120,7 +120,7 @@
 - `BeaconTracker` (`src/detect/beacon.rs`):
   - Tracks outbound payload bursts per `(src_ip, dst_ip, dst_port)` (rolling window of `32` events, max `5,000` tuples with LRU eviction).
   - Groups sub-second handshake+request bursts per 4-tuple so single HTTPS connections yield 1 timing sample per connection while persistent keep-alive requests >= 1.5s apart yield distinct samples.
-  - Evaluates when `samples >= 8` and elapsed span `>= 30s` (ignoring `mu_t < 2.0s` and allowlisted targets):
+  - Evaluates when `samples >= 8` and elapsed span `>= 30s` (ignoring `mu_t < 2.0s`, allowlisted targets, multicast, broadcast, unspecified IPs, and LAN discovery/media ports `1900`, `5353`, `8008`, `8009`):
     - `timing_score = clamp(1.0 - (cv_t / 0.35), 0.0, 1.0)`
     - `size_score = clamp(1.0 - (cv_s / 0.30), 0.0, 1.0)`
     - `count_confidence = clamp((samples as f64) / confidence_divisor, 0.0, 1.0)` (default `12.0`, configurable)
@@ -131,8 +131,9 @@
   - Within `cooldown_secs` (`30s` in packet time), increments `hit_count` and updates `last_seen` on the active alert without emitting a duplicate alert or duplicate evidence slice.
 
 ### 3.4 Incident Correlation, Black Box Slicer & Storyboard (`src/incident/`)
-- `CorrelationHub` (`src/incident/mod.rs`):
-  - Bounded `dns_cache` (`10,000` IP -> recent domain resolutions), `tls_cache` (`10,000` 4-tuple/endpoint -> SNI, JA4, PQC status, HRR flag), `flow_stats` (`10,000` bidirectional/directed flow byte & packet counters).
+- `CorrelationHub` (`src/incident/mod.rs`) & `NetworkTopology` (`src/incident/topology.rs`):
+  - Bounded IP-exact `dns_cache` (`10,000` IP -> recent domain resolutions with CNAME chaining, no cross-flow `last_dns` bleed), `tls_cache` (`10,000` 4-tuple/endpoint -> SNI, JA4, PQC status, HRR flag), `flow_stats` (`10,000` bidirectional/directed flow byte & packet counters), and process attribution strictly checked against verified local host IPs.
+  - `NetworkTopology` aggregates all L2/L3/L4/L7 traffic into bounded graphs (`MAX_TOPOLOGY_NODES = 256`, `MAX_TOPOLOGY_EDGES = 512` with idle eviction), explicit `TrafficRole` (`Source`, `Destination`, `Both`, `Gateway`), passive `DeviceCategory` (`OUI`, local NIC, streaming SNI/ports isolated off `SRC`), directed interaction edges, and clustered Graphviz DOT output (`cluster_sources`, `cluster_gateway`, `cluster_destinations`).
 - `StoryboardBuilder` (`src/incident/storyboard.rs`):
   - Joins `process` (optional; `None` in Milestones 1-3 / replay) -> `dns_query` -> `tls_session` -> `flow_stats` -> `beacon_score` -> `alert` -> `evidence_pcap` into `IncidentStoryboard` + deterministic 1-line summary.
 - `EvidenceSlicer` (`src/incident/slicer.rs`):
@@ -164,6 +165,7 @@
 | `RuleEngine` Scan / Flood / ARP Maps | `10,000` tracked sources/IPs | Time-window expiry + bounded LRU eviction at cap |
 | `AlertEngine` Dedup Table | `10,000` active keys | Expiry after `cooldown_secs` + oldest eviction at cap |
 | `CorrelationHub` DNS / TLS / Flow Caches | `10,000` entries each | FIFO/LRU bounded eviction |
+| `NetworkTopology` Full-Scope Graph | `256` nodes, `512` edges | Deterministic oldest-idle eviction across L2/L3/L4 traffic |
 | `CorrelationHub` Stream Transcripts & Swimlanes | `2,000` sessions, `64 KiB` / `128` events | Bounded LRU eviction + per-session hard caps |
 | `QuicInitialTracker` CRYPTO State | `2,000` flows, `16 KiB` / flow | LRU eviction + per-flow `CRYPTO` ceiling |
 | `IpEnricher` GeoIP/ASN Cache | `10,000` IPs | Bounded FIFO eviction (`O(1)` lookup on steady traffic) |
@@ -190,5 +192,5 @@ All modules under `src/capture/` and `src/decode/` strictly enforce:
   - Shared pure-Rust table/endpoint parsers compile and run unit tests across all host targets; `NoopAttributor` is strictly used for offline replay and permission-denied fallbacks.
 - **Interactive UI (`src/ui/`) & Diagnostics (`src/doctor.rs`):**
   - `InterfacePicker` (`src/ui/picker.rs`): zero-arg TUI adapter chooser with passive `/sys/class/net` RX sparklines (plus `--no-default-features` offline help screen).
-  - `AppState` & `views.rs`: modal `UiMode` (`InterfacePicker`, `Dashboard`, `Inspector(Tree | Graph | Dot | Travel | Stream)`) with panic-safe `TerminalGuard` (raw mode + alternate screen + mouse capture + panic hook), wire-accurate field `ByteSpan` highlighting, input-focus hotkey isolation, and localhost embedded HTTP + SSE `WebServerHandle` (`127.0.0.1:7878`, active in both TUI and `--headless`).
+  - `AppState` & `views.rs`: modal `UiMode` (`InterfacePicker`, `Dashboard` with 6 tabs including `6 Network Map`, `Inspector(Tree | Graph | Travel | Stream)`) with panic-safe `TerminalGuard` (raw mode + alternate screen + mouse capture + panic hook), Unicode-connector field tree with expandable TCP bit flags, wire-accurate `ByteSpan` highlighting, auto-clearing status banners, input-focus hotkey isolation, and localhost embedded HTTP + SSE `WebServerHandle` (`127.0.0.1:7878`, serving `/`, `/api/snapshot.json`, `/api/topology.dot`, and `/events` in both TUI and `--headless`).
   - `pktwatch doctor`: checks OS capture permissions (`CapEff` bitmask on Linux without spawning `getcap`, `/dev/bpf*` on macOS, Npcap DLL guard on Windows), `dot -V`, and configured `.mmdb` paths.

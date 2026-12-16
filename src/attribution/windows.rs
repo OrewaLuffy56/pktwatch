@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(target_os = "windows")]
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "windows")]
 use std::path::Path;
@@ -8,8 +10,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
-use crate::attribution::ProcessAttributor;
+use crate::attribution::{
+    collect_concrete_bound_ips, is_verified_local_host_ip, ProcessAttributor,
+};
 use crate::attribution::{lookup_socket_wildcard, L4Proto, ProcessInfo};
+#[cfg(target_os = "windows")]
+use crate::incident::topology::detect_live_local_ips;
 
 #[cfg(target_os = "windows")]
 const DEFAULT_WINDOWS_TTL: Duration = Duration::from_secs(2);
@@ -210,14 +216,15 @@ pub fn index_windows_entries(
     map
 }
 
-pub fn resolve_windows_socket(
+pub fn resolve_windows_socket_with_wildcard(
     sockets: &HashMap<(L4Proto, IpAddr, u16), u32>,
     procs: &HashMap<u32, ProcessInfo>,
     proto: L4Proto,
     local_ip: IpAddr,
     local_port: u16,
+    allow_wildcard: bool,
 ) -> Option<ProcessInfo> {
-    let pid = lookup_socket_wildcard(sockets, proto, local_ip, local_port)?;
+    let pid = lookup_socket_wildcard(sockets, proto, local_ip, local_port, allow_wildcard)?;
     Some(procs.get(&pid).cloned().unwrap_or_else(|| ProcessInfo {
         pid,
         uid: 0,
@@ -227,12 +234,24 @@ pub fn resolve_windows_socket(
     }))
 }
 
+pub fn resolve_windows_socket(
+    sockets: &HashMap<(L4Proto, IpAddr, u16), u32>,
+    procs: &HashMap<u32, ProcessInfo>,
+    proto: L4Proto,
+    local_ip: IpAddr,
+    local_port: u16,
+) -> Option<ProcessInfo> {
+    resolve_windows_socket_with_wildcard(sockets, procs, proto, local_ip, local_port, true)
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Debug, Default)]
 struct WindowsCache {
     last_refresh: Option<Instant>,
     sockets: HashMap<(L4Proto, IpAddr, u16), u32>,
     procs: HashMap<u32, ProcessInfo>,
+    bound_ips: HashSet<IpAddr>,
+    iface_ips: HashSet<IpAddr>,
 }
 
 #[cfg(target_os = "windows")]
@@ -413,6 +432,8 @@ impl WindowsAttributor {
         cache.last_refresh = Some(now);
         cache.sockets.clear();
         cache.procs.clear();
+        cache.bound_ips.clear();
+        cache.iface_ips = detect_live_local_ips();
 
         let mut all_entries = Vec::new();
         all_entries.extend(parse_mib_tcp4_bytes(&Self::query_tcp_bytes(u32::from(
@@ -429,6 +450,7 @@ impl WindowsAttributor {
         ))));
 
         cache.sockets = index_windows_entries(all_entries);
+        cache.bound_ips = collect_concrete_bound_ips(&cache.sockets);
         for &pid in cache.sockets.values() {
             if let std::collections::hash_map::Entry::Vacant(e) = cache.procs.entry(pid) {
                 e.insert(Self::resolve_pid_info(pid));
@@ -439,10 +461,23 @@ impl WindowsAttributor {
 
 #[cfg(target_os = "windows")]
 impl ProcessAttributor for WindowsAttributor {
+    fn is_system_attributor(&self) -> bool {
+        true
+    }
+
     fn resolve(&self, proto: L4Proto, local_ip: IpAddr, local_port: u16) -> Option<ProcessInfo> {
         let mut cache = self.cache.lock().ok()?;
         self.refresh_cache(&mut cache);
-        resolve_windows_socket(&cache.sockets, &cache.procs, proto, local_ip, local_port)
+        let allow_wildcard =
+            is_verified_local_host_ip(local_ip, &cache.bound_ips, &cache.iface_ips);
+        resolve_windows_socket_with_wildcard(
+            &cache.sockets,
+            &cache.procs,
+            proto,
+            local_ip,
+            local_port,
+            allow_wildcard,
+        )
     }
 }
 
@@ -535,6 +570,48 @@ mod tests {
         .expect("resolved Windows UDP :: wildcard");
         assert_eq!(p2.pid, 880);
         assert_eq!(p2.comm, "pid_880");
+    }
+
+    #[test]
+    fn non_wildcard_windows_resolver_blocks_remote_and_multicast_peers() {
+        let mut udp4 = Vec::new();
+        udp4.extend_from_slice(&1u32.to_le_bytes());
+        udp4.extend_from_slice(&[0, 0, 0, 0]);
+        push_port_be_as_le_dword(&mut udp4, 5353);
+        udp4.extend_from_slice(&777u32.to_le_bytes());
+
+        let sockets = index_windows_entries(parse_mib_udp4_bytes(&udp4));
+        let mut procs = HashMap::new();
+        procs.insert(
+            777,
+            ProcessInfo {
+                pid: 777,
+                uid: 0,
+                comm: "svchost.exe".to_string(),
+                exe_path: None,
+                cmdline: None,
+            },
+        );
+        // Remote LAN peer with allow_wildcard=false MUST return None
+        assert!(resolve_windows_socket_with_wildcard(
+            &sockets,
+            &procs,
+            L4Proto::Udp,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 29, 86)),
+            5353,
+            false,
+        )
+        .is_none());
+        // Multicast target never matches
+        assert!(resolve_windows_socket_with_wildcard(
+            &sockets,
+            &procs,
+            L4Proto::Udp,
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)),
+            5353,
+            true,
+        )
+        .is_none());
     }
 
     #[test]

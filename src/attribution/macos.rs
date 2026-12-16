@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv6Addr};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -8,8 +10,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
-use crate::attribution::ProcessAttributor;
+use crate::attribution::{
+    collect_concrete_bound_ips, is_verified_local_host_ip, ProcessAttributor,
+};
 use crate::attribution::{lookup_socket_wildcard, L4Proto, ProcessInfo};
+#[cfg(target_os = "macos")]
+use crate::incident::topology::detect_live_local_ips;
 
 #[cfg(target_os = "macos")]
 const DEFAULT_MACOS_TTL: Duration = Duration::from_secs(2);
@@ -149,13 +155,14 @@ pub fn index_lsof_entries(
     map
 }
 
-pub fn resolve_lsof_entry(
+pub fn resolve_lsof_entry_with_wildcard(
     sockets: &HashMap<(L4Proto, IpAddr, u16), LsofSocketEntry>,
     proto: L4Proto,
     local_ip: IpAddr,
     local_port: u16,
+    allow_wildcard: bool,
 ) -> Option<ProcessInfo> {
-    let entry = lookup_socket_wildcard(sockets, proto, local_ip, local_port)?;
+    let entry = lookup_socket_wildcard(sockets, proto, local_ip, local_port, allow_wildcard)?;
     Some(ProcessInfo {
         pid: entry.pid,
         uid: if entry.uid == u32::MAX { 0 } else { entry.uid },
@@ -165,11 +172,22 @@ pub fn resolve_lsof_entry(
     })
 }
 
+pub fn resolve_lsof_entry(
+    sockets: &HashMap<(L4Proto, IpAddr, u16), LsofSocketEntry>,
+    proto: L4Proto,
+    local_ip: IpAddr,
+    local_port: u16,
+) -> Option<ProcessInfo> {
+    resolve_lsof_entry_with_wildcard(sockets, proto, local_ip, local_port, true)
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Debug, Default)]
 struct MacosCache {
     last_refresh: Option<Instant>,
     sockets: HashMap<(L4Proto, IpAddr, u16), LsofSocketEntry>,
+    bound_ips: HashSet<IpAddr>,
+    iface_ips: HashSet<IpAddr>,
 }
 
 #[cfg(target_os = "macos")]
@@ -227,6 +245,8 @@ impl MacosAttributor {
         }
         cache.last_refresh = Some(now);
         cache.sockets.clear();
+        cache.bound_ips.clear();
+        cache.iface_ips = detect_live_local_ips();
 
         let Ok(output) = Command::new("lsof")
             .args(["-n", "-P", "-iTCP", "-iUDP", "-F", "pcuTPn"])
@@ -246,15 +266,28 @@ impl MacosAttributor {
             entry.exe_path = exe;
         }
         cache.sockets = index_lsof_entries(entries);
+        cache.bound_ips = collect_concrete_bound_ips(&cache.sockets);
     }
 }
 
 #[cfg(target_os = "macos")]
 impl ProcessAttributor for MacosAttributor {
+    fn is_system_attributor(&self) -> bool {
+        true
+    }
+
     fn resolve(&self, proto: L4Proto, local_ip: IpAddr, local_port: u16) -> Option<ProcessInfo> {
         let mut cache = self.cache.lock().ok()?;
         self.refresh_cache(&mut cache);
-        resolve_lsof_entry(&cache.sockets, proto, local_ip, local_port)
+        let allow_wildcard =
+            is_verified_local_host_ip(local_ip, &cache.bound_ips, &cache.iface_ips);
+        resolve_lsof_entry_with_wildcard(
+            &cache.sockets,
+            proto,
+            local_ip,
+            local_port,
+            allow_wildcard,
+        )
     }
 }
 
@@ -323,6 +356,37 @@ n*:*\n";
         .expect("wildcard UDP :53 lookup");
         assert_eq!(wildcard.pid, 77);
         assert_eq!(wildcard.comm, "mDNSResponder");
+    }
+
+    #[test]
+    fn non_wildcard_lsof_resolver_blocks_remote_and_multicast_peers() {
+        let fixture = "\
+p77\n\
+cmDNSResponder\n\
+u65\n\
+f7\n\
+tIPv4\n\
+PUDP\n\
+n*:5353\n";
+        let map = index_lsof_entries(parse_lsof_machine_output(fixture));
+        // With allow_wildcard=false (remote LAN peer), *:5353 MUST NOT match
+        assert!(resolve_lsof_entry_with_wildcard(
+            &map,
+            L4Proto::Udp,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 29, 86)),
+            5353,
+            false,
+        )
+        .is_none());
+        // Multicast IP never matches even with allow_wildcard=true
+        assert!(resolve_lsof_entry_with_wildcard(
+            &map,
+            L4Proto::Udp,
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)),
+            5353,
+            true,
+        )
+        .is_none());
     }
 
     #[test]

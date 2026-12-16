@@ -8,7 +8,7 @@ use crate::decode::dns::shannon_entropy;
 use crate::decode::pqc::{is_weak_cipher_suite, PqcAuditStatus};
 use crate::decode::tcp_reassembly::FlowKey;
 use crate::decode::{NetworkInfo, TransportInfo};
-use crate::detect::beacon::{BeaconEvaluation, BeaconTracker};
+use crate::detect::beacon::{is_beacon_excluded_target, BeaconEvaluation, BeaconTracker};
 
 const MAX_TRACKED_KEYS: usize = 10_000;
 
@@ -412,7 +412,10 @@ impl RuleEngine {
                         };
                         let is_outbound =
                             self.resolve_outbound_client_flow(flow, tcp.flags.is_syn_only());
-                        if is_outbound && !analysis.decoded.payload.is_empty() {
+                        if is_outbound
+                            && !analysis.decoded.payload.is_empty()
+                            && !is_beacon_excluded_target(*src_ip, *dst_ip, tcp.dst_port)
+                        {
                             if let Some(eval) = self.beacon_tracker.record_outbound(
                                 flow,
                                 ts_ns,
@@ -453,7 +456,10 @@ impl RuleEngine {
                             dst_port: udp.dst_port,
                         };
                         let is_outbound = self.resolve_outbound_client_flow(flow, false);
-                        if is_outbound && udp.dst_port != 53 && !analysis.decoded.payload.is_empty()
+                        if is_outbound
+                            && udp.dst_port != 53
+                            && !analysis.decoded.payload.is_empty()
+                            && !is_beacon_excluded_target(*src_ip, *dst_ip, udp.dst_port)
                         {
                             if let Some(eval) = self.beacon_tracker.record_outbound(
                                 flow,

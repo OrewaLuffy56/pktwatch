@@ -34,22 +34,22 @@
 
 **Wireshark is a forensic microscope** for zooming into individual packets by hand after something already went wrong. **`pktwatch` is a 24/7 security radar and network dashcam**: it watches live traffic (or replays `.pcap` / `.pcapng` files) inside hard memory caps, automatically flags scans, cleartext passwords, C2 beacons, and weak/non-quantum encryption, links alerts to the local Linux process, and saves a clean 40-second `.pcap` clip (`30s` before + `10s` after each incident) so you never lose the evidence.
 
-Built from the ground up with **zero-panic parsing** (no `.unwrap()`, `.expect()`, or unchecked slice indexing on packet bytes), `pktwatch` runs comfortably over SSH, inside headless pipelines (`--headless` + optional `--web`), or as an interactive `btop`-style 5-tab + 5-mode Packet Inspector dashboard across **Linux, macOS, and Windows**.
+Built from the ground up with **zero-panic parsing** (no `.unwrap()`, `.expect()`, or unchecked slice indexing on packet bytes), `pktwatch` runs comfortably over SSH, inside headless pipelines (`--headless` + optional `--web`), or as an interactive `btop`-style 6-tab Dashboard + 4-mode Packet Inspector across **Linux, macOS, and Windows**.
 
 ---
 
 ## What's New in `v0.2.0`
 
 - **Zero-Friction Startup & Shorthand:** Run bare `pktwatch` for a live interactive **Interface Picker** (with packet-rate sparklines), `pktwatch dump.pcap` for instant offline replay, `pktwatch --auto` to jump straight to the primary active interface, `-i wlan0 -i tailscale0` for timestamp-merged **multi-interface live capture** (with automatic mixed-LinkType `.pcapng` evidence slicing), and `pktwatch doctor` for per-OS capability / Npcap / Graphviz / MMDB diagnostics.
-- **5-Mode Packet & Flow Inspector (`Enter` or click):**
-  - **`[1] Tree Structure`:** Collapsible protocol tree down to **individual fields** synchronized with exact wire offsets in the Hex/ASCII pane (or safely tagged `[reassembled stream]` when L7 spans multiple TCP segments).
-  - **`[2] Graphical Structure`:** Braille `Canvas` node-link topology (`PID -> NIC -> Gateway -> Remote/ASN`), live `Sparkline`, and protocol `BarChart`.
-  - **`[3] DOT Graph`:** Strictly escaped Graphviz `digraph` (`y` OSC 52 / clipboard copy, `s` save `.dot`, `g` render SVG via `dot -Tsvg`).
-  - **`[4] Packet Travel`:** Spatial hop path (`PID -> NIC -> Gateway -> Passive TTL Hops -> Remote/ASN/Geo` + opt-in `--enable-active-probes` traceroute in live mode) + temporal swimlane ladder (`SYN`, `SYN|ACK`, `TLS`, `RETRANS`, `ZERO-WIN`, RTT/jitter).
-  - **`[5] Follow Stream`:** Reassembled bidirectional in-order TCP/UDP transcript (`C2S` vs `S2C`, `m` UTF-8/ASCII/Hex toggle, `/` stream search, `s` save to file).
-- **Localhost `--web` / `--web-port` Live Dashboard:** Self-contained embedded HTML/SVG/SSE UI served on `127.0.0.1:7878` (works in both TUI and `--headless` mode).
+- **4-Mode Packet & Flow Inspector (`Enter` or click):**
+  - **`[1] Packet Tree`:** Collapsible Unicode connector protocol tree (`├─`, `└─`, `│`) down to **individual fields** and expandable bit sub-fields (such as TCP `Flags` bits at `l4 + 13`), synchronized with exact wire offsets in the Hex/ASCII pane (or safely tagged `[reassembled stream]` when L7 spans multiple TCP segments).
+  - **`[2] Flow Graph`:** Braille `Canvas` topology (`Per-Flow` `PID -> NIC -> Gateway -> Remote/ASN` or `m`-toggled `Full-Scope`), live `Sparkline`, descending top-6 protocol `BarChart` (with `Other` overflow), plus integrated Graphviz DOT/SVG inspection (`v` toggles Visual Graph vs. line-numbered DOT Source, `y` OSC 52 / clipboard copy, `s` save `.dot`, `g` render `.svg` via `dot`/`twopi`).
+  - **`[3] Packet Travel`:** Spatial hop path (`PID -> NIC -> Gateway -> Passive TTL Hops -> Remote/ASN/Geo` + opt-in `--enable-active-probes` traceroute in live mode) + temporal swimlane ladder (`SYN`, `SYN|ACK`, `TLS`, `KEEP-ALIVE`, `RETRANS`, `ZERO-WIN`, outbound RTT/jitter).
+  - **`[4] Follow Stream`:** Reassembled bidirectional in-order TCP/UDP transcript (`C2S` vs `S2C`, `m` UTF-8/ASCII/Hex toggle, `/` stream search, `s` save to file).
+- **Tab `6 Network Map` (Full-Scope Network Topology):** Dedicated host-role map separating `Sources`, `Gateway / Both`, and `Destinations` (`Src->Dst Split` 3-column and `Radial Hub` layouts, `l` layout switch, `f` role filter, Left/Right pane navigation, per-node `Interacting with Destinations` / `Contacted by Sources` drawer, `Enter` flow jump, and clustered `network_full.dot`/`.svg` export) completely distinct from per-flow Inspector views.
+- **Localhost `--web` / `--web-port` Live Dashboard:** Self-contained embedded HTML/SVG/SSE UI served on `127.0.0.1:7878` (works in both TUI and `--headless` mode), exposing `/api/snapshot.json`, `/api/topology.dot`, and `/events` SSE with **`Full-Scope Network`** (`Src -> Dst Split`, `Radial Hub`, `Force Graph`) and **`Per-Flow Focus`** views.
 - **QUIC v1 & v2 Initial PQC/JA4 Dissection:** Pure-Rust RFC 9001 (`0x00000001`) & RFC 9369 (`0x6b3343cf`) Initial decryption, AES-128-ECB header-protection removal, out-of-order `CRYPTO` reassembly, bare-handshake TLS `ClientHello` SNI/`h3`/offered-groups/`q13d...` JA4 extraction (`PENDING` passive PQC posture).
-- **Cross-Platform Process Attribution, GeoIP/ASN, IANA Services & RTT Jitter:** Native live socket attribution on Linux (`/proc`), macOS (`lsof` + `proc_pidpath`), and Windows (`iphlpapi` `GetExtendedTcpTable` + `QueryFullProcessImageNameW`), offline IANA service mapping + bounded `--mmdb` `.mmdb` lookup cache (`10k` IPs), and RFC 6298 EWMA RTT + sample variance (`rtt_jitter_ns`) & TCP `ZeroWindow` stall tracking.
+- **Cross-Platform Process Attribution, GeoIP/ASN, IANA Services, Outbound RTT & Keep-Alives:** Native live socket attribution on Linux (`/proc`), macOS (`lsof` + `proc_pidpath`), and Windows (`iphlpapi` `GetExtendedTcpTable` + `QueryFullProcessImageNameW`) gated strictly to verified local host IPs, offline IANA service mapping + bounded `--mmdb` `.mmdb` lookup cache (`10k` IPs), outbound-only RFC 6298 EWMA RTT + sample variance (`rtt_jitter_ns`), non-anomalous 0B/1B TCP `[KEEP-ALIVE]` detection, and `ZeroWindow` stall tracking.
 
 ---
 
@@ -91,15 +91,15 @@ flowchart LR
     subgraph AN["Analyzer Thread (pktwatch-analyzer)"]
         direction TB
         RB["RingBuffer (60s / 50 MiB) + EvidenceSlicer (PCAP & mixed-LinkType PCAPNG)"]
-        DEC["L2-L4 Dissector + TcpReassembler (EWMA RTT, Jitter, ZeroWin)<br/>DNS · HTTP/1.x · FTP · TLS 1.2/1.3 · QUIC v1/v2 Initial · JA4 · RFC 10024 PQC · IANA/MMDB"]
+        DEC["L2-L4 Dissector + TcpReassembler (Outbound RTT, Jitter, Keep-Alive, ZeroWin)<br/>DNS · HTTP/1.x · FTP · TLS 1.2/1.3 · QUIC v1/v2 Initial · JA4 · RFC 10024 PQC · IANA/MMDB"]
         DET["RuleEngine + BeaconTracker + AlertEngine (30s cooldown)"]
-        COR["ProcessAttributor (Linux/macOS/Windows or Noop) + CorrelationHub (Streams/Swimlanes/DOT)"]
+        COR["ProcessAttributor (Linux/macOS/Windows or Noop) + CorrelationHub (NetworkTopology/Streams/DOT)"]
         RB --> DEC --> DET --> COR
     end
     CH2(["bounded(4096) SinkCommand"])
     ST["Storage Thread (pktwatch-storage)<br/>500ms Batched SQLite WAL · JSONL · Async Webhook"]
     CH3(["bounded UiSnapshot + 127.0.0.1 --web SSE"])
-    TUI["Ratatui TUI (Picker · 5-Tab Dashboard · 5-Mode Inspector) + Localhost Web UI"]
+    TUI["Ratatui TUI (Picker · 6-Tab Dashboard · 4-Mode Inspector) + Localhost Web UI (/api/topology.dot)"]
 
     CAP --> CH1 --> AN
     AN --> CH2 --> ST
@@ -298,7 +298,7 @@ Press `q` to quit cleanly, then inspect the clipped `.pcap` in `pktwatch` itself
 | `--mmdb <MMDB>` | *(none, repeatable)* | Path to local MaxMind `.mmdb` database (ASN / City / Country), bounded `10k`-IP cache |
 | `--web` | `false` | Start embedded localhost HTTP + SSE dashboard |
 | `--web-port <PORT>` | `7878` | Port on `127.0.0.1` for `--web` (works in both TUI and `--headless` mode) |
-| `--enable-active-probes` | `false` | Opt-in bounded non-blocking traceroute/tracert inside Inspector `[4]` during live mode |
+| `--enable-active-probes` | `false` | Opt-in bounded non-blocking traceroute/tracert inside Inspector `[3]` during live mode |
 | `pktwatch --version` | `0.2.0` | Print binary version (`0.2.0`) |
 
 ### `pktwatch doctor`
@@ -357,17 +357,18 @@ example.com                  93.184.216.34:443      CLASSICAL_ONLY       X25519 
 
 ---
 
-## Full 5-Tab TUI Guide
+## Full 6-Tab TUI Guide
 
 The Ratatui TUI uses a Catppuccin Mocha dark RGB theme with a persistent header (`PKTWATCH`, `LIVE` / `REPLAY` / `REPLAY EOF` / `PAUSED` badges, capture source, live packets/sec sparkline, total packets/flows/alerts, and atomic `Dropped` counter).
 
-### The 5 Tabs
+### The 6 Tabs
 
-1. **`1 Packets`:** Live/replay scrollable packet table (`#`, `Time`, `Src`, `Dst`, `Proto`, `Len`, `Info`) with a split bottom pane containing an expandable **Protocol Dissection Tree** (L2 -> L3 -> L4 -> L7 DNS/HTTP/TLS/JA4/PQC) and a synchronized **Hex / ASCII Payload Viewer** that highlights the byte range of whichever protocol layer you select.
-2. **`2 Alerts & Storyboards`:** Rounded severity-coded incident cards showing rule ID, hit count, full correlated chain (`PID -> DNS -> TLS/JA4/PQC -> Metrics`), and `Evidence: evidence/alert_*.pcap`. Press `Enter` to inspect full process `exe`/`cmdline` and summary details.
-3. **`3 Flows & Top Talkers`:** Bidirectional flows ranked by bytes or packets (`s` toggles sort), showing `PID / Exe`, SNI, inline throughput share bars, `SYN -> SYN-ACK` RTT, and per-flow retransmissions. Press `Enter` for full TCP health (`DupACKs`, `OutOfOrder`) and JA4/PQC details.
+1. **`1 Packets`:** Live/replay scrollable packet table (`#`, `Time`, `Src`, `Dst`, `Proto`, `Len`, `Info`) with a split bottom pane containing an expandable **Protocol Dissection Tree** (L2 -> L3 -> L4 -> L7 DNS/HTTP/TLS/JA4/PQC with Unicode tree connectors) and a synchronized **Hex / ASCII Payload Viewer** that highlights the byte range of whichever protocol layer you select.
+2. **`2 Alerts & Storyboards`:** Rounded severity-coded incident cards showing rule ID, hit count, full correlated chain (`PID -> IP-exact DNS -> TLS/JA4/PQC -> Metrics`), clean L2 ARP/MAC formatting, and `Evidence: evidence/alert_*.pcap`. Press `Enter` to inspect full process `exe`/`cmdline` and summary details.
+3. **`3 Flows & Top Talkers`:** Bidirectional flows ranked by bytes or packets (`s` toggles sort), showing `PID / Exe`, SNI, inline throughput share bars, outbound `SYN -> SYN-ACK` RTT, and per-flow retransmissions. Press `Enter` for full TCP health (`DupACKs`, `OutOfOrder`, `Keep-Alive`) and JA4/PQC details.
 4. **`4 PQC TLS Posture`:** Prominent `Gauge` + stacked proportion bar comparing `PQC_PROTECTED` vs. `PQC_DOWNGRADE` vs. `CLASSICAL_ONLY` vs. `OBSOLETE_DRAFT_PQC`, HelloRetryRequest (`HRR`) fallback counters, and a per-SNI breakdown table.
-5. **`5 Beacon Monitor`:** Ranked periodic outbound targets with `Samples`, `Mean Int`, `CV_t`, `CV_s`, normalized `0.00–1.00` score, and visual confidence meters.
+5. **`5 Beacon Monitor`:** Ranked periodic outbound targets with `Samples`, `Mean Int`, `CV_t`, `CV_s`, normalized `0.00–1.00` score, and visual `Confidence Meter` (automatically excluding multicast, broadcast, unspecified, and LAN discovery ports `1900`/`5353`/`8008`/`8009`).
+6. **`6 Network Map`:** Full-scope multi-device network topology separating `Sources`, `Gateway / Both`, and `Destinations` across `Src->Dst Split` and `Radial Hub` layouts (`l` toggles layout, `f` cycles `All`/`Sources Only`/`Destinations Only`), paired with a per-node interaction drawer (`Interacting with Destinations` / `Contacted by Sources`), `Enter` jump to flow inspection, and full-network `.dot`/`.svg` export (`y`/`s`/`g`).
 
 ### Catppuccin Mocha Status & Severity Badges
 
@@ -384,21 +385,22 @@ The Ratatui TUI uses a Catppuccin Mocha dark RGB theme with a persistent header 
 
 | Input | Action |
 |---|---|
-| `1` – `5` / mouse click | Switch main tabs (Dashboard) or sub-tabs (`[1]` Tree .. `[5]` Stream inside Inspector) |
+| `1` – `6` / mouse click | Switch main tabs (`1` Packets .. `6` Network Map in Dashboard) or `1` – `4` sub-tabs (`[1]` Tree .. `[4]` Stream inside Inspector) |
 | `Tab` / `Shift+Tab` | Cycle forward / backward through tabs |
-| `j` / `Down`, `k` / `Up` / scroll wheel | Move row selection or tree/scroll position down / up |
+| `j` / `Down`, `k` / `Up` / scroll wheel | Move row selection, tree cursor, node/interaction selection (`6 Network Map`), or scroll position |
 | `PageDown` / `PageUp` | Jump 10 rows down / up |
 | `g` / `Home`, `G` / `End` | Jump to first / last row |
-| `h` / `Left`, `l` / `Right` | Collapse/expand protocol layer in `[1] Tree` or navigate layer pane |
-| `Enter` / row click | Open the 5-mode **Packet &amp; Flow Inspector** (`Esc` returns to Dashboard) |
-| `/` | Focus live display filter (`Enter` apply keeping previous valid filter on syntax error, `Esc` cancel) or search stream in `[5]` |
+| `h` / `Left`, `l` / `Right` | Collapse/expand layers & bit fields (`[1] Tree`), switch Left/Right focus (`6 Network Map`), or toggle `l` layout (`6 Network Map`) |
+| `f` | Cycle role filter (`All` / `Sources Only` / `Destinations Only`) on `6 Network Map` |
+| `Enter` / row click | Open the 4-mode **Packet &amp; Flow Inspector** (`Esc` returns to Dashboard), or inspect interaction target on `6 Network Map` |
+| `/` | Focus live display filter (`Enter` apply keeping previous valid filter on syntax error, `Esc` cancel) or search stream in `[4]` |
 | `F` / right-click | Quick-filter packets/flows by the selected IP/port (`No-op` on non-IP rows) |
 | `x` / `E` | Non-blocking export of the selected flow/incident capture via `EvidenceSlicer` (`.pcap` or mixed-LinkType `.pcapng`) |
-| `y` / `s` / `g` (in `[3] DOT`) | Copy DOT via OSC 52 + system clipboard (`y`), save `.dot` file (`s`), or render `.svg` via `dot -Tsvg` (`g`) |
-| `m` / `s` (in `[5] Stream`) | Cycle `UTF-8` / `ASCII` / `Hex` stream transcript (`m`) or save stream file (`s`) |
-| `p` / `e` | Toggle Tab 1 inline detail split preview (Dashboard) or trigger gated active probe in `[4] Travel` (with `--enable-active-probes`) |
+| `m` / `v` / `y` / `s` / `g` (in `[2] Flow Graph` or `6 Network Map`) | Toggle `Per-Flow`/`Full-Scope` (`m` in `[2]`), toggle `Visual Graph`/`DOT Source` (`v` in `[2]`), copy DOT (`y`), save `.dot` (`s`), or render `.svg` (`g`) |
+| `m` / `s` (in `[4] Stream`) | Cycle `UTF-8` / `ASCII` / `Hex` stream transcript (`m`) or save stream file (`s`) |
+| `p` / `e` | Toggle Tab 1 inline detail split preview (Dashboard) or trigger gated active probe in `[3] Travel` (with `--enable-active-probes`) |
 | `s` | Toggle Tab 3 flow sort between `Bytes` and `Packets` |
-| `Space` | Pause / resume live scroll (Dashboard) or toggle layer expansion (`[1] Tree`) / multi-select NIC (Picker) |
+| `Space` | Pause / resume live scroll (Dashboard), fold/unfold (`[1] Tree`), or multi-select NIC (Picker) |
 | `q` or `Ctrl+C` | Cleanly shut down capture, `--web` server, storage sinks, and restore terminal (also panic-safe via `TerminalGuard`) |
 
 ### Live Display Filter Operators (`/` or `--filter`)

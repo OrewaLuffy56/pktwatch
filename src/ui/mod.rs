@@ -52,6 +52,7 @@ pub const MAX_UI_FLOWS: usize = 300;
 pub const MAX_UI_TLS_SESSIONS: usize = 500;
 pub const MAX_UI_BEACONS: usize = 300;
 pub const PPS_HISTORY_LEN: usize = 60;
+pub const STATUS_BANNER_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -197,27 +198,24 @@ impl InspectorScope {
 pub enum InspectorTab {
     Tree = 0,
     Graph = 1,
-    Dot = 2,
-    Travel = 3,
-    Stream = 4,
+    Travel = 2,
+    Stream = 3,
 }
 
 impl InspectorTab {
-    pub const ALL: [InspectorTab; 5] = [
+    pub const ALL: [InspectorTab; 4] = [
         InspectorTab::Tree,
         InspectorTab::Graph,
-        InspectorTab::Dot,
         InspectorTab::Travel,
         InspectorTab::Stream,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Tree => "[1] Tree Structure",
-            Self::Graph => "[2] Graphical Structure",
-            Self::Dot => "[3] DOT Graph",
-            Self::Travel => "[4] Packet Travel",
-            Self::Stream => "[5] Follow Stream",
+            Self::Tree => "[1] Packet Tree",
+            Self::Graph => "[2] Flow Graph",
+            Self::Travel => "[3] Packet Travel",
+            Self::Stream => "[4] Follow Stream",
         }
     }
 
@@ -225,17 +223,15 @@ impl InspectorTab {
         match self {
             Self::Tree => "1 Tree",
             Self::Graph => "2 Graph",
-            Self::Dot => "3 DOT",
-            Self::Travel => "4 Travel",
-            Self::Stream => "5 Stream",
+            Self::Travel => "3 Travel",
+            Self::Stream => "4 Stream",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
             Self::Tree => Self::Graph,
-            Self::Graph => Self::Dot,
-            Self::Dot => Self::Travel,
+            Self::Graph => Self::Travel,
             Self::Travel => Self::Stream,
             Self::Stream => Self::Tree,
         }
@@ -245,8 +241,7 @@ impl InspectorTab {
         match self {
             Self::Tree => Self::Stream,
             Self::Graph => Self::Tree,
-            Self::Dot => Self::Graph,
-            Self::Travel => Self::Dot,
+            Self::Travel => Self::Graph,
             Self::Stream => Self::Travel,
         }
     }
@@ -288,6 +283,7 @@ impl StreamDisplayMode {
 pub enum TreeCursorItem {
     Layer(usize),
     Field(usize, usize),
+    SubField(usize, usize, usize),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -310,6 +306,8 @@ pub struct ProtocolFieldNode {
     pub name: String,
     pub value: String,
     pub span: Option<ByteSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ProtocolFieldNode>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -430,6 +428,7 @@ pub struct AppState {
     pub selected_layer: usize,
     pub tree_cursor: usize,
     pub expanded_layers: HashSet<usize>,
+    pub expanded_fields: HashSet<(usize, usize)>,
     pub packet_detail_visible: bool,
 
     pub selected_alert: usize,
@@ -475,6 +474,7 @@ pub struct AppState {
     pub enable_active_probes: bool,
     pub next_export_id: u64,
     pub status_message: Option<String>,
+    pub status_set_at: Option<Instant>,
     pub async_status: Arc<Mutex<Option<String>>>,
     pub shared_ring: Option<Arc<Mutex<RingBuffer>>>,
     pub active_probe_cache: Arc<Mutex<HashMap<IpAddr, Vec<String>>>>,
@@ -506,6 +506,7 @@ impl AppState {
             selected_layer: 0,
             tree_cursor: 0,
             expanded_layers,
+            expanded_fields: HashSet::new(),
             packet_detail_visible: true,
             selected_alert: 0,
             alert_detail_expanded: false,
@@ -542,6 +543,7 @@ impl AppState {
             enable_active_probes: false,
             next_export_id: 1,
             status_message: None,
+            status_set_at: None,
             async_status: Arc::new(Mutex::new(None)),
             shared_ring: None,
             active_probe_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -563,10 +565,27 @@ impl AppState {
         self
     }
 
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_set_at = Some(Instant::now());
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status_message = None;
+        self.status_set_at = None;
+    }
+
     pub fn poll_async_status(&mut self) {
-        if let Ok(mut guard) = self.async_status.try_lock() {
-            if let Some(msg) = guard.take() {
-                self.status_message = Some(msg);
+        let next_msg = self.async_status.try_lock().ok().and_then(|mut g| g.take());
+        if let Some(msg) = next_msg {
+            self.set_status(msg);
+            return;
+        }
+        if self.status_message.is_some() {
+            match self.status_set_at {
+                None => self.status_set_at = Some(Instant::now()),
+                Some(ts) if ts.elapsed() >= STATUS_BANNER_TTL => self.clear_status(),
+                Some(_) => {}
             }
         }
     }
@@ -888,8 +907,14 @@ impl AppState {
         for (l_idx, layer) in pkt.layers.iter().enumerate() {
             items.push(TreeCursorItem::Layer(l_idx));
             if self.expanded_layers.contains(&l_idx) {
-                for f_idx in 0..layer.fields.len() {
+                for (f_idx, field) in layer.fields.iter().enumerate() {
                     items.push(TreeCursorItem::Field(l_idx, f_idx));
+                    if !field.children.is_empty() && self.expanded_fields.contains(&(l_idx, f_idx))
+                    {
+                        for sf_idx in 0..field.children.len() {
+                            items.push(TreeCursorItem::SubField(l_idx, f_idx, sf_idx));
+                        }
+                    }
                 }
             }
         }
@@ -905,6 +930,12 @@ impl AppState {
                 .get(*l)
                 .and_then(|node| node.fields.get(*f))
                 .and_then(|field| field.span),
+            Some(TreeCursorItem::SubField(l, f, sf)) => pkt
+                .layers
+                .get(*l)
+                .and_then(|node| node.fields.get(*f))
+                .and_then(|field| field.children.get(*sf))
+                .and_then(|child| child.span),
             None => pkt
                 .layers
                 .get(self.selected_layer)
@@ -1135,7 +1166,7 @@ impl AppState {
             self.filter_error = None;
             self.selected_packet = 0;
             self.clamp_selections();
-            self.status_message = Some(format!("Quick filter: {expr}"));
+            self.set_status(format!("Quick filter: {expr}"));
         }
     }
 
@@ -1223,7 +1254,7 @@ impl AppState {
         }
 
         if packets.is_empty() {
-            self.status_message = Some("No packets matched selection for export".to_string());
+            self.set_status("No packets matched selection for export");
             return;
         }
 
@@ -1232,7 +1263,7 @@ impl AppState {
         let evidence_dir = self.evidence_dir.clone();
         let status_slot = Arc::clone(&self.async_status);
 
-        self.status_message = Some(format!("Exporting {} packets...", packets.len()));
+        self.set_status(format!("Exporting {} packets...", packets.len()));
         std::thread::spawn(move || {
             let msg = match EvidenceSlicer::export_packets_slice(
                 &evidence_dir,
@@ -1301,24 +1332,24 @@ impl AppState {
             let _ = try_system_clipboard(&dot);
         }
 
-        self.status_message = Some("Copied DOT graph (OSC 52 / clipboard)".to_string());
+        self.set_status("Copied DOT graph (OSC 52 / clipboard)");
     }
 
     fn save_dot_file(&mut self) -> Option<PathBuf> {
         let dot = self.active_inspector_dot();
         if fs::create_dir_all(&self.evidence_dir).is_err() {
-            self.status_message = Some("Failed to create evidence dir for DOT".to_string());
+            self.set_status("Failed to create evidence dir for DOT");
             return None;
         }
         let stem = self.export_dot_filename_stem();
         let path = self.evidence_dir.join(format!("{stem}.dot"));
         match fs::write(&path, dot) {
             Ok(()) => {
-                self.status_message = Some(format!("Saved DOT -> {}", path.display()));
+                self.set_status(format!("Saved DOT -> {}", path.display()));
                 Some(path)
             }
             Err(err) => {
-                self.status_message = Some(format!("Save DOT error: {err}"));
+                self.set_status(format!("Save DOT error: {err}"));
                 None
             }
         }
@@ -1349,7 +1380,7 @@ impl AppState {
     fn render_dot_svg(&mut self) {
         let dot = self.active_inspector_dot();
         if fs::create_dir_all(&self.evidence_dir).is_err() {
-            self.status_message = Some("Failed to create evidence dir for SVG".to_string());
+            self.set_status("Failed to create evidence dir for SVG");
             return;
         }
         let stem = self.export_dot_filename_stem();
@@ -1366,25 +1397,25 @@ impl AppState {
         match render_res {
             Ok(svg_bytes) => match fs::write(&svg_path, &svg_bytes) {
                 Ok(()) => {
-                    self.status_message = Some(format!("Rendered SVG -> {}", svg_path.display()));
+                    self.set_status(format!("Rendered SVG -> {}", svg_path.display()));
                 }
                 Err(err) => {
-                    self.status_message = Some(format!("Write SVG error: {err}"));
+                    self.set_status(format!("Write SVG error: {err}"));
                 }
             },
             Err(err_msg) => {
-                self.status_message = Some(format!("{err_msg}; save `.dot` with [s] instead"));
+                self.set_status(format!("{err_msg}; save `.dot` with [s] instead"));
             }
         }
     }
 
     fn save_follow_stream_file(&mut self) {
         let Some(trace) = self.inspected_flow_trace().cloned() else {
-            self.status_message = Some("No stream transcript for selected flow".to_string());
+            self.set_status("No stream transcript for selected flow");
             return;
         };
         if fs::create_dir_all(&self.evidence_dir).is_err() {
-            self.status_message = Some("Failed to create evidence dir".to_string());
+            self.set_status("Failed to create evidence dir");
             return;
         }
         let id = self.export_file_id();
@@ -1401,10 +1432,10 @@ impl AppState {
         }
         match fs::write(&path, out) {
             Ok(()) => {
-                self.status_message = Some(format!("Saved stream -> {}", path.display()));
+                self.set_status(format!("Saved stream -> {}", path.display()));
             }
             Err(err) => {
-                self.status_message = Some(format!("Save stream error: {err}"));
+                self.set_status(format!("Save stream error: {err}"));
             }
         }
     }
@@ -1582,14 +1613,38 @@ impl AppState {
     fn handle_dashboard_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('1') => self.active_tab = Tab::Packets,
-            KeyCode::Char('2') => self.active_tab = Tab::Alerts,
-            KeyCode::Char('3') => self.active_tab = Tab::Flows,
-            KeyCode::Char('4') => self.active_tab = Tab::Pqc,
-            KeyCode::Char('5') => self.active_tab = Tab::Beacons,
-            KeyCode::Char('6') => self.active_tab = Tab::NetworkMap,
-            KeyCode::Tab => self.active_tab = self.active_tab.next(),
-            KeyCode::BackTab => self.active_tab = self.active_tab.prev(),
+            KeyCode::Char('1') => {
+                self.clear_status();
+                self.active_tab = Tab::Packets;
+            }
+            KeyCode::Char('2') => {
+                self.clear_status();
+                self.active_tab = Tab::Alerts;
+            }
+            KeyCode::Char('3') => {
+                self.clear_status();
+                self.active_tab = Tab::Flows;
+            }
+            KeyCode::Char('4') => {
+                self.clear_status();
+                self.active_tab = Tab::Pqc;
+            }
+            KeyCode::Char('5') => {
+                self.clear_status();
+                self.active_tab = Tab::Beacons;
+            }
+            KeyCode::Char('6') => {
+                self.clear_status();
+                self.active_tab = Tab::NetworkMap;
+            }
+            KeyCode::Tab => {
+                self.clear_status();
+                self.active_tab = self.active_tab.next();
+            }
+            KeyCode::BackTab => {
+                self.clear_status();
+                self.active_tab = self.active_tab.prev();
+            }
             KeyCode::Char('/') => {
                 self.filter_editing = true;
                 self.filter_error = None;
@@ -1669,10 +1724,8 @@ impl AppState {
             KeyCode::Char('l') => {
                 if self.active_tab == Tab::NetworkMap {
                     self.netmap_layout = self.netmap_layout.toggle();
-                    self.status_message = Some(format!(
-                        "Network Map layout: {}",
-                        self.netmap_layout.label()
-                    ));
+                    let label = self.netmap_layout.label();
+                    self.set_status(format!("Network Map layout: {label}"));
                 } else if self.active_tab == Tab::Packets {
                     let max_layer = self
                         .filtered_packet_indices()
@@ -1751,11 +1804,12 @@ impl AppState {
             self.active_tab = Tab::Packets;
             self.selected_packet = 0;
             self.clamp_selections();
-            self.status_message = Some(format!("Filtered Packets: {expr}"));
+            self.set_status(format!("Filtered Packets: {expr}"));
         }
     }
 
     pub fn open_inspector_for_selection(&mut self) {
+        self.clear_status();
         self.dot_scroll = 0;
         self.travel_scroll = 0;
         self.stream_scroll = 0;
@@ -1766,19 +1820,30 @@ impl AppState {
     fn handle_inspector_key(&mut self, sub: InspectorTab, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
+                self.clear_status();
                 self.mode = UiMode::Dashboard;
                 self.inspector_flow_override = None;
             }
             KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('1') => self.mode = UiMode::Inspector(InspectorTab::Tree),
-            KeyCode::Char('2') => self.mode = UiMode::Inspector(InspectorTab::Graph),
-            KeyCode::Char('3') => self.mode = UiMode::Inspector(InspectorTab::Dot),
-            KeyCode::Char('4') => {
+            KeyCode::Char('1') => {
+                self.clear_status();
+                self.mode = UiMode::Inspector(InspectorTab::Tree);
+            }
+            KeyCode::Char('2') => {
+                self.clear_status();
+                self.mode = UiMode::Inspector(InspectorTab::Graph);
+            }
+            KeyCode::Char('3') => {
+                self.clear_status();
                 self.mode = UiMode::Inspector(InspectorTab::Travel);
                 self.maybe_spawn_active_probe();
             }
-            KeyCode::Char('5') => self.mode = UiMode::Inspector(InspectorTab::Stream),
+            KeyCode::Char('4') => {
+                self.clear_status();
+                self.mode = UiMode::Inspector(InspectorTab::Stream);
+            }
             KeyCode::Tab => {
+                self.clear_status();
                 let next = sub.next();
                 self.mode = UiMode::Inspector(next);
                 if next == InspectorTab::Travel {
@@ -1786,6 +1851,7 @@ impl AppState {
                 }
             }
             KeyCode::BackTab => {
+                self.clear_status();
                 let prev = sub.prev();
                 self.mode = UiMode::Inspector(prev);
                 if prev == InspectorTab::Travel {
@@ -1795,12 +1861,7 @@ impl AppState {
             KeyCode::Char('x') | KeyCode::Char('E') => self.trigger_export(),
             _ => match sub {
                 InspectorTab::Tree => self.handle_inspector_tree_key(key),
-                InspectorTab::Graph => {
-                    if key.code == KeyCode::Char('m') {
-                        self.inspector_scope = self.inspector_scope.toggle();
-                    }
-                }
-                InspectorTab::Dot => match key.code {
+                InspectorTab::Graph => match key.code {
                     KeyCode::Char('m') => {
                         self.inspector_scope = self.inspector_scope.toggle();
                         self.dot_scroll = 0;
@@ -1876,34 +1937,90 @@ impl AppState {
                 self.tree_cursor = self.tree_cursor.saturating_sub(1);
             }
             KeyCode::Char(' ') => {
-                if let Some(item) = items.get(self.tree_cursor) {
-                    let layer_idx = match item {
-                        TreeCursorItem::Layer(l) | TreeCursorItem::Field(l, _) => *l,
-                    };
-                    if !self.expanded_layers.remove(&layer_idx) {
-                        self.expanded_layers.insert(layer_idx);
+                if let Some(item) = items.get(self.tree_cursor).copied() {
+                    match item {
+                        TreeCursorItem::Layer(l) => {
+                            if !self.expanded_layers.remove(&l) {
+                                self.expanded_layers.insert(l);
+                            }
+                            self.clamp_selections();
+                        }
+                        TreeCursorItem::Field(l, f) => {
+                            let has_children = pkt
+                                .layers
+                                .get(l)
+                                .and_then(|node| node.fields.get(f))
+                                .is_some_and(|field| !field.children.is_empty());
+                            if has_children {
+                                if !self.expanded_fields.remove(&(l, f)) {
+                                    self.expanded_fields.insert((l, f));
+                                }
+                                self.clamp_selections();
+                            }
+                        }
+                        TreeCursorItem::SubField(l, f, _) => {
+                            self.expanded_fields.remove(&(l, f));
+                            let updated = self.visible_tree_items(&pkt);
+                            if let Some(parent_pos) = updated
+                                .iter()
+                                .position(|it| matches!(it, TreeCursorItem::Field(li, fi) if *li == l && *fi == f))
+                            {
+                                self.tree_cursor = parent_pos;
+                            }
+                            self.clamp_selections();
+                        }
                     }
-                    self.clamp_selections();
                 }
             }
             KeyCode::Char('l') | KeyCode::Right => {
-                if let Some(TreeCursorItem::Layer(l)) = items.get(self.tree_cursor).copied() {
-                    if !self.expanded_layers.contains(&l) {
-                        self.expanded_layers.insert(l);
-                    } else if self.tree_cursor.saturating_add(1)
-                        < self.visible_tree_items(&pkt).len()
-                    {
-                        self.tree_cursor = self.tree_cursor.saturating_add(1);
+                if let Some(item) = items.get(self.tree_cursor).copied() {
+                    match item {
+                        TreeCursorItem::Layer(l) => {
+                            if !self.expanded_layers.contains(&l) {
+                                self.expanded_layers.insert(l);
+                            } else if self.tree_cursor.saturating_add(1)
+                                < self.visible_tree_items(&pkt).len()
+                            {
+                                self.tree_cursor = self.tree_cursor.saturating_add(1);
+                            }
+                        }
+                        TreeCursorItem::Field(l, f) => {
+                            let has_children = pkt
+                                .layers
+                                .get(l)
+                                .and_then(|node| node.fields.get(f))
+                                .is_some_and(|field| !field.children.is_empty());
+                            if has_children {
+                                if !self.expanded_fields.contains(&(l, f)) {
+                                    self.expanded_fields.insert((l, f));
+                                } else if self.tree_cursor.saturating_add(1)
+                                    < self.visible_tree_items(&pkt).len()
+                                {
+                                    self.tree_cursor = self.tree_cursor.saturating_add(1);
+                                }
+                            }
+                        }
+                        TreeCursorItem::SubField(_, _, _) => {}
                     }
                 }
             }
             KeyCode::Char('h') | KeyCode::Left => {
                 if let Some(item) = items.get(self.tree_cursor).copied() {
                     match item {
-                        TreeCursorItem::Field(l, _) => {
+                        TreeCursorItem::SubField(l, f, _) => {
                             if let Some(parent_pos) = items.iter().position(
-                                |it| matches!(it, TreeCursorItem::Layer(idx) if *idx == l),
+                                |it| matches!(it, TreeCursorItem::Field(li, fi) if *li == l && *fi == f),
                             ) {
+                                self.tree_cursor = parent_pos;
+                            }
+                        }
+                        TreeCursorItem::Field(l, f) => {
+                            if self.expanded_fields.contains(&(l, f)) {
+                                self.expanded_fields.remove(&(l, f));
+                            } else if let Some(parent_pos) = items
+                                .iter()
+                                .position(|it| matches!(it, TreeCursorItem::Layer(idx) if *idx == l))
+                            {
                                 self.tree_cursor = parent_pos;
                             }
                         }
@@ -1919,7 +2036,9 @@ impl AppState {
         let updated = self.visible_tree_items(&pkt);
         if let Some(item) = updated.get(self.tree_cursor) {
             self.selected_layer = match item {
-                TreeCursorItem::Layer(l) | TreeCursorItem::Field(l, _) => *l,
+                TreeCursorItem::Layer(l)
+                | TreeCursorItem::Field(l, _)
+                | TreeCursorItem::SubField(l, _, _) => *l,
             };
         }
     }
@@ -1949,6 +2068,7 @@ impl AppState {
             MouseEventKind::Down(MouseButton::Left) => {
                 for &(tab, rect) in &self.hitboxes.dashboard_tabs {
                     if Self::point_in_rect(mouse.column, mouse.row, rect) {
+                        self.clear_status();
                         self.active_tab = tab;
                         return;
                     }
@@ -2045,6 +2165,7 @@ impl AppState {
             MouseEventKind::Down(MouseButton::Left) => {
                 for &(itab, rect) in &self.hitboxes.inspector_tabs {
                     if Self::point_in_rect(mouse.column, mouse.row, rect) {
+                        self.clear_status();
                         self.mode = UiMode::Inspector(itab);
                         if itab == InspectorTab::Travel {
                             self.maybe_spawn_active_probe();
@@ -2071,7 +2192,9 @@ impl AppState {
                             self.tree_cursor = idx;
                             if let Some(item) = items.get(idx) {
                                 self.selected_layer = match item {
-                                    TreeCursorItem::Layer(l) | TreeCursorItem::Field(l, _) => *l,
+                                    TreeCursorItem::Layer(l)
+                                    | TreeCursorItem::Field(l, _)
+                                    | TreeCursorItem::SubField(l, _, _) => *l,
                                 };
                             }
                         }
@@ -2085,17 +2208,15 @@ impl AppState {
                         self.tree_cursor = self.tree_cursor.saturating_add(1).min(max_c);
                     }
                 }
-                InspectorTab::Dot => self.dot_scroll = self.dot_scroll.saturating_add(1),
+                InspectorTab::Graph => self.dot_scroll = self.dot_scroll.saturating_add(1),
                 InspectorTab::Travel => self.travel_scroll = self.travel_scroll.saturating_add(1),
                 InspectorTab::Stream => self.stream_scroll = self.stream_scroll.saturating_add(1),
-                InspectorTab::Graph => {}
             },
             MouseEventKind::ScrollUp => match sub {
                 InspectorTab::Tree => self.tree_cursor = self.tree_cursor.saturating_sub(1),
-                InspectorTab::Dot => self.dot_scroll = self.dot_scroll.saturating_sub(1),
+                InspectorTab::Graph => self.dot_scroll = self.dot_scroll.saturating_sub(1),
                 InspectorTab::Travel => self.travel_scroll = self.travel_scroll.saturating_sub(1),
                 InspectorTab::Stream => self.stream_scroll = self.stream_scroll.saturating_sub(1),
-                InspectorTab::Graph => {}
             },
             _ => {}
         }
@@ -2453,7 +2574,9 @@ pub fn build_packet_row(
             t.ack_num,
             analysis.decoded.payload.len()
         );
-        if analysis.tcp_health.retransmission {
+        if analysis.tcp_health.keep_alive {
+            s.push_str(" [KEEP-ALIVE]");
+        } else if analysis.tcp_health.retransmission {
             s.push_str(" [RETRANS]");
         } else if analysis.tcp_health.duplicate_ack {
             s.push_str(" [DUP-ACK]");
@@ -2483,21 +2606,25 @@ pub fn build_packet_row(
                 name: "Index".to_string(),
                 value: raw.index.to_string(),
                 span: None,
+                children: Vec::new(),
             },
             ProtocolFieldNode {
                 name: "Timestamp".to_string(),
                 value: time_display.clone(),
                 span: None,
+                children: Vec::new(),
             },
             ProtocolFieldNode {
                 name: "Wire Len".to_string(),
                 value: format!("{} B", raw.orig_len),
                 span: span_of(0, raw_cap),
+                children: Vec::new(),
             },
             ProtocolFieldNode {
                 name: "Link Type".to_string(),
                 value: raw.link_type.to_string(),
                 span: span_of(0, l2_end),
+                children: Vec::new(),
             },
         ],
     });
@@ -2511,6 +2638,7 @@ pub fn build_packet_row(
                         name: "Dst MAC".to_string(),
                         value: format_mac(dm),
                         span: span_of(0, 6),
+                        children: Vec::new(),
                     });
                 }
                 if let Some(sm) = analysis.decoded.src_mac {
@@ -2518,6 +2646,7 @@ pub fn build_packet_row(
                         name: "Src MAC".to_string(),
                         value: format_mac(sm),
                         span: span_of(6, 6),
+                        children: Vec::new(),
                     });
                 }
                 l2_fields.push(ProtocolFieldNode {
@@ -2528,6 +2657,7 @@ pub fn build_packet_row(
                         .map(|[b0, b1]| format!("0x{b0:02x}{b1:02x}"))
                         .unwrap_or_else(|| "-".to_string()),
                     span: span_of(12, 2),
+                    children: Vec::new(),
                 });
                 for (v_idx, vid) in analysis.decoded.vlan_ids.iter().enumerate() {
                     let v_off = 14usize.saturating_add(v_idx.saturating_mul(4));
@@ -2535,6 +2665,7 @@ pub fn build_packet_row(
                         name: format!("VLAN #{v_idx}"),
                         value: vid.to_string(),
                         span: span_of(v_off, 4),
+                        children: Vec::new(),
                     });
                 }
             }
@@ -2544,6 +2675,7 @@ pub fn build_packet_row(
                         name: "Src MAC".to_string(),
                         value: format_mac(sm),
                         span: span_of(6, 6),
+                        children: Vec::new(),
                     });
                 }
                 l2_fields.push(ProtocolFieldNode {
@@ -2554,6 +2686,7 @@ pub fn build_packet_row(
                         .map(|[b0, b1]| format!("0x{b0:02x}{b1:02x}"))
                         .unwrap_or_else(|| "-".to_string()),
                     span: span_of(14, 2),
+                    children: Vec::new(),
                 });
             }
             LinkType::LinuxSll2 => {
@@ -2565,12 +2698,14 @@ pub fn build_packet_row(
                         .map(|[b0, b1]| format!("0x{b0:02x}{b1:02x}"))
                         .unwrap_or_else(|| "-".to_string()),
                     span: span_of(0, 2),
+                    children: Vec::new(),
                 });
                 if let Some(sm) = analysis.decoded.src_mac {
                     l2_fields.push(ProtocolFieldNode {
                         name: "Src MAC".to_string(),
                         value: format_mac(sm),
                         span: span_of(12, 6),
+                        children: Vec::new(),
                     });
                 }
             }
@@ -2598,26 +2733,31 @@ pub fn build_packet_row(
                         name: "Operation".to_string(),
                         value: op_name,
                         span: span_of(l3_off.saturating_add(6), 2),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Sender MAC".to_string(),
                         value: format_mac(arp.sender_mac),
                         span: span_of(l3_off.saturating_add(8), 6),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Sender IP".to_string(),
                         value: arp.sender_ip.to_string(),
                         span: span_of(l3_off.saturating_add(14), 4),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Target MAC".to_string(),
                         value: format_mac(arp.target_mac),
                         span: span_of(l3_off.saturating_add(18), 6),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Target IP".to_string(),
                         value: arp.target_ip.to_string(),
                         span: span_of(l3_off.saturating_add(24), 4),
+                        children: Vec::new(),
                     },
                 ],
             });
@@ -2635,6 +2775,7 @@ pub fn build_packet_row(
                         name: "Version / IHL".to_string(),
                         value: "IPv4".to_string(),
                         span: span_of(l3_off, 1),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Total Length".to_string(),
@@ -2644,26 +2785,31 @@ pub fn build_packet_row(
                             .map(|arr| u16::from_be_bytes(arr).to_string())
                             .unwrap_or_else(|| "-".to_string()),
                         span: span_of(l3_off.saturating_add(2), 2),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "TTL".to_string(),
                         value: ttl.to_string(),
                         span: span_of(l3_off.saturating_add(8), 1),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Protocol".to_string(),
                         value: format!("{proto:?}"),
                         span: span_of(l3_off.saturating_add(9), 1),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Source IP".to_string(),
                         value: src_ip.to_string(),
                         span: span_of(l3_off.saturating_add(12), 4),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Dest IP".to_string(),
                         value: dst_ip.to_string(),
                         span: span_of(l3_off.saturating_add(16), 4),
+                        children: Vec::new(),
                     },
                 ]
             } else {
@@ -2672,26 +2818,31 @@ pub fn build_packet_row(
                         name: "Version / Flow".to_string(),
                         value: "IPv6".to_string(),
                         span: span_of(l3_off, 4),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Next Header".to_string(),
                         value: format!("{proto:?}"),
                         span: span_of(l3_off.saturating_add(6), 1),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Hop Limit".to_string(),
                         value: ttl.to_string(),
                         span: span_of(l3_off.saturating_add(7), 1),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Source IP".to_string(),
                         value: src_ip.to_string(),
                         span: span_of(l3_off.saturating_add(8), 16),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Dest IP".to_string(),
                         value: dst_ip.to_string(),
                         span: span_of(l3_off.saturating_add(24), 16),
+                        children: Vec::new(),
                     },
                 ]
             };
@@ -2706,41 +2857,71 @@ pub fn build_packet_row(
 
     match &analysis.decoded.transport {
         Some(TransportInfo::Tcp(t)) => {
+            let flags_span = span_of(l4_off.saturating_add(13), 1);
+            let flag_children = [
+                ("CWR", 0x80u8, t.flags.cwr),
+                ("ECE", 0x40, t.flags.ece),
+                ("URG", 0x20, t.flags.urg),
+                ("ACK", 0x10, t.flags.ack),
+                ("PSH", 0x08, t.flags.psh),
+                ("RST", 0x04, t.flags.rst),
+                ("SYN", 0x02, t.flags.syn),
+                ("FIN", 0x01, t.flags.fin),
+            ]
+            .iter()
+            .map(|(name, mask, set)| ProtocolFieldNode {
+                name: (*name).to_string(),
+                value: if *set {
+                    format!("1 (Set, 0x{mask:02x})")
+                } else {
+                    format!("0 (Not set, 0x{mask:02x})")
+                },
+                span: flags_span,
+                children: Vec::new(),
+            })
+            .collect();
             let mut tcp_fields = vec![
                 ProtocolFieldNode {
                     name: "Src Port".to_string(),
                     value: t.src_port.to_string(),
                     span: span_of(l4_off, 2),
+                    children: Vec::new(),
                 },
                 ProtocolFieldNode {
                     name: "Dst Port".to_string(),
                     value: t.dst_port.to_string(),
                     span: span_of(l4_off.saturating_add(2), 2),
+                    children: Vec::new(),
                 },
                 ProtocolFieldNode {
                     name: "Seq".to_string(),
                     value: t.seq.to_string(),
                     span: span_of(l4_off.saturating_add(4), 4),
+                    children: Vec::new(),
                 },
                 ProtocolFieldNode {
                     name: "Ack".to_string(),
                     value: t.ack_num.to_string(),
                     span: span_of(l4_off.saturating_add(8), 4),
+                    children: Vec::new(),
                 },
                 ProtocolFieldNode {
                     name: "Header Len".to_string(),
                     value: format!("{} B", usize::from(t.data_offset).saturating_mul(4)),
                     span: span_of(l4_off.saturating_add(12), 1),
+                    children: Vec::new(),
                 },
                 ProtocolFieldNode {
                     name: "Flags".to_string(),
                     value: format_tcp_flags(t.flags),
-                    span: span_of(l4_off.saturating_add(13), 1),
+                    span: flags_span,
+                    children: flag_children,
                 },
                 ProtocolFieldNode {
                     name: "Window".to_string(),
                     value: t.window.to_string(),
                     span: span_of(l4_off.saturating_add(14), 2),
+                    children: Vec::new(),
                 },
             ];
             if let Some(svc) = iana_service_name(L4Proto::Tcp, t.dst_port)
@@ -2750,6 +2931,7 @@ pub fn build_packet_row(
                     name: "IANA Service".to_string(),
                     value: svc.to_string(),
                     span: span_of(l4_off.saturating_add(2), 2),
+                    children: Vec::new(),
                 });
             }
             if let Some(rtt) = analysis.tcp_health.handshake_rtt_ns {
@@ -2757,6 +2939,7 @@ pub fn build_packet_row(
                     name: "Handshake RTT".to_string(),
                     value: format_rtt(Some(rtt)),
                     span: None,
+                    children: Vec::new(),
                 });
             }
             if let Some(srtt) = analysis.tcp_health.srtt_ns {
@@ -2764,6 +2947,7 @@ pub fn build_packet_row(
                     name: "EWMA RTT".to_string(),
                     value: format_rtt(Some(srtt)),
                     span: None,
+                    children: Vec::new(),
                 });
             }
             if let Some(jitter) = analysis.tcp_health.rtt_jitter_ns {
@@ -2771,25 +2955,36 @@ pub fn build_packet_row(
                     name: "RTT Jitter".to_string(),
                     value: format_rtt(Some(jitter)),
                     span: None,
+                    children: Vec::new(),
                 });
             }
-            if analysis.tcp_health.retransmission {
+            if analysis.tcp_health.keep_alive {
+                tcp_fields.push(ProtocolFieldNode {
+                    name: "Health".to_string(),
+                    value: "Keep-Alive [KEEP-ALIVE]".to_string(),
+                    span: None,
+                    children: Vec::new(),
+                });
+            } else if analysis.tcp_health.retransmission {
                 tcp_fields.push(ProtocolFieldNode {
                     name: "Health".to_string(),
                     value: "Retransmission".to_string(),
                     span: None,
+                    children: Vec::new(),
                 });
             } else if analysis.tcp_health.out_of_order {
                 tcp_fields.push(ProtocolFieldNode {
                     name: "Health".to_string(),
                     value: "Out-of-Order".to_string(),
                     span: None,
+                    children: Vec::new(),
                 });
             } else if analysis.tcp_health.duplicate_ack {
                 tcp_fields.push(ProtocolFieldNode {
                     name: "Health".to_string(),
                     value: "Duplicate ACK".to_string(),
                     span: None,
+                    children: Vec::new(),
                 });
             }
             if analysis.tcp_health.zero_window {
@@ -2797,6 +2992,7 @@ pub fn build_packet_row(
                     name: "Stall".to_string(),
                     value: "Zero Window".to_string(),
                     span: span_of(l4_off.saturating_add(14), 2),
+                    children: Vec::new(),
                 });
             }
             layers.push(ProtocolLayerNode {
@@ -2816,16 +3012,19 @@ pub fn build_packet_row(
                     name: "Src Port".to_string(),
                     value: u.src_port.to_string(),
                     span: span_of(l4_off, 2),
+                    children: Vec::new(),
                 },
                 ProtocolFieldNode {
                     name: "Dst Port".to_string(),
                     value: u.dst_port.to_string(),
                     span: span_of(l4_off.saturating_add(2), 2),
+                    children: Vec::new(),
                 },
                 ProtocolFieldNode {
                     name: "Length".to_string(),
                     value: u.length.to_string(),
                     span: span_of(l4_off.saturating_add(4), 2),
+                    children: Vec::new(),
                 },
                 ProtocolFieldNode {
                     name: "Checksum".to_string(),
@@ -2835,6 +3034,7 @@ pub fn build_packet_row(
                         .map(|[b0, b1]| format!("0x{b0:02x}{b1:02x}"))
                         .unwrap_or_else(|| "-".to_string()),
                     span: span_of(l4_off.saturating_add(6), 2),
+                    children: Vec::new(),
                 },
             ];
             if let Some(svc) = iana_service_name(L4Proto::Udp, u.dst_port)
@@ -2844,6 +3044,7 @@ pub fn build_packet_row(
                     name: "IANA Service".to_string(),
                     value: svc.to_string(),
                     span: span_of(l4_off.saturating_add(2), 2),
+                    children: Vec::new(),
                 });
             }
             layers.push(ProtocolLayerNode {
@@ -2865,21 +3066,25 @@ pub fn build_packet_row(
                             name: "Version".to_string(),
                             value: ver_label.to_string(),
                             span: span_of(payload_off.saturating_add(1), 4),
+                            children: Vec::new(),
                         },
                         ProtocolFieldNode {
                             name: "DCID".to_string(),
                             value: q.dcid_hex.clone(),
                             span: None,
+                            children: Vec::new(),
                         },
                         ProtocolFieldNode {
                             name: "Packet Number".to_string(),
                             value: q.packet_number.to_string(),
                             span: None,
+                            children: Vec::new(),
                         },
                         ProtocolFieldNode {
                             name: "CRYPTO Payload".to_string(),
                             value: format!("{} bytes (decrypted)", q.crypto_bytes_len),
                             span: None,
+                            children: Vec::new(),
                         },
                     ],
                 });
@@ -2898,6 +3103,7 @@ pub fn build_packet_row(
                             .map(|[t, c]| format!("{t} / {c}"))
                             .unwrap_or_else(|| "-".to_string()),
                         span: span_of(l4_off, 2),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Checksum".to_string(),
@@ -2907,11 +3113,13 @@ pub fn build_packet_row(
                             .map(|[b0, b1]| format!("0x{b0:02x}{b1:02x}"))
                             .unwrap_or_else(|| "-".to_string()),
                         span: span_of(l4_off.saturating_add(2), 2),
+                        children: Vec::new(),
                     },
                     ProtocolFieldNode {
                         name: "Payload Len".to_string(),
                         value: analysis.decoded.payload.len().to_string(),
                         span: span_of(payload_off, analysis.decoded.payload.len()),
+                        children: Vec::new(),
                     },
                 ],
             });
@@ -2952,6 +3160,7 @@ pub fn build_packet_row(
                         name: "Tx ID".to_string(),
                         value: format!("{:#06x}", dns.id),
                         span: single_pkt_dns.then(|| span_of(dns_base, 2)).flatten(),
+                        children: Vec::new(),
                     });
                     l7_fields.push(ProtocolFieldNode {
                         name: "RCODE".to_string(),
@@ -2959,6 +3168,7 @@ pub fn build_packet_row(
                         span: single_pkt_dns
                             .then(|| span_of(dns_base.saturating_add(2), 2))
                             .flatten(),
+                        children: Vec::new(),
                     });
                     for q in &dns.questions {
                         let sp = dns_span(q.span);
@@ -2971,6 +3181,7 @@ pub fn build_packet_row(
                             name: "Question".to_string(),
                             value: format!("{} ({:?}){suffix}", q.name, q.qtype),
                             span: sp,
+                            children: Vec::new(),
                         });
                     }
                     for ans in &dns.answers {
@@ -2984,6 +3195,7 @@ pub fn build_packet_row(
                             name: "Answer".to_string(),
                             value: format!("{} -> {:?}{suffix}", ans.name, ans.rdata),
                             span: sp,
+                            children: Vec::new(),
                         });
                     }
                 }
@@ -3022,6 +3234,7 @@ pub fn build_packet_row(
                             req_val
                         },
                         span: first_line_span,
+                        children: Vec::new(),
                     });
 
                     let mut add_http_header = |name: &str, val: &str, prefix: &[u8]| {
@@ -3037,6 +3250,7 @@ pub fn build_packet_row(
                             name: name.to_string(),
                             value: disp,
                             span: sp,
+                            children: Vec::new(),
                         });
                     };
 
@@ -3063,6 +3277,7 @@ pub fn build_packet_row(
                             (*command).to_string()
                         },
                         span: sp,
+                        children: Vec::new(),
                     });
                 }
                 AppEvent::TlsHandshake {
@@ -3108,6 +3323,7 @@ pub fn build_packet_row(
                             name: "SNI".to_string(),
                             value: val,
                             span: sp,
+                            children: Vec::new(),
                         });
                     }
                     if let Some(ja4) = &audit.ja4 {
@@ -3121,11 +3337,13 @@ pub fn build_packet_row(
                             name: "JA4".to_string(),
                             value: format!("{}{suffix}", ja4.ja4),
                             span: sp,
+                            children: Vec::new(),
                         });
                         l7_fields.push(ProtocolFieldNode {
                             name: "JA4 Raw".to_string(),
                             value: format!("{}{suffix}", ja4.ja4_raw),
                             span: sp,
+                            children: Vec::new(),
                         });
                     }
                     l7_fields.push(ProtocolFieldNode {
@@ -3145,6 +3363,7 @@ pub fn build_packet_row(
                         } else {
                             None
                         },
+                        children: Vec::new(),
                     });
                     if let Some(g) = audit.negotiated_group {
                         let sp = tls_field_span(
@@ -3161,6 +3380,7 @@ pub fn build_packet_row(
                             name: "Negotiated Group".to_string(),
                             value: format!("{} ({g:#06x}){suffix}", named_group_name(g)),
                             span: sp,
+                            children: Vec::new(),
                         });
                     }
                     if audit.hrr_seen {
@@ -3168,6 +3388,7 @@ pub fn build_packet_row(
                             name: "HRR".to_string(),
                             value: "HelloRetryRequest observed".to_string(),
                             span: None,
+                            children: Vec::new(),
                         });
                     }
                     if let Some(ch) = client_hello {
@@ -3187,6 +3408,7 @@ pub fn build_packet_row(
                                 name: "Offered Groups".to_string(),
                                 value: format!("{}{suffix}", groups.join(", ")),
                                 span: sp,
+                                children: Vec::new(),
                             });
                         }
                     }
@@ -3201,6 +3423,7 @@ pub fn build_packet_row(
                             name: "Cipher".to_string(),
                             value: format!("{:#06x}{suffix}", sh.cipher_suite),
                             span: sp,
+                            children: Vec::new(),
                         });
                     }
                 }
@@ -3211,6 +3434,7 @@ pub fn build_packet_row(
                 name: "Raw Payload".to_string(),
                 value: format!("{} bytes", analysis.decoded.payload.len()),
                 span: payload_span,
+                children: Vec::new(),
             });
         }
 

@@ -160,12 +160,20 @@ impl IncidentStoryboard {
             ]),
             None => "Process\\nunknown / offline".to_string(),
         };
-        let src_label = dot_lines(&["Source".to_string(), self.src_ip.to_string()]);
-        let dst_label = dot_lines(&[
-            "Destination".to_string(),
-            format!("{}:{}", self.dst_ip, self.dst_port),
-            format!("DNS: {}", self.dns_domain.as_deref().unwrap_or("-")),
-        ]);
+        let src_label = if self.src_ip.is_unspecified() && self.dst_ip.is_unspecified() {
+            dot_lines(&["Source".to_string(), "Link Layer (L2)".to_string()])
+        } else {
+            dot_lines(&["Source".to_string(), self.src_ip.to_string()])
+        };
+        let dst_label = if self.dst_ip.is_unspecified() && self.dst_port == 0 {
+            dot_lines(&["Target".to_string(), format!("L2 Frame ({})", self.rule_id)])
+        } else {
+            dot_lines(&[
+                "Destination".to_string(),
+                format!("{}:{}", self.dst_ip, self.dst_port),
+                format!("DNS: {}", self.dns_domain.as_deref().unwrap_or("-")),
+            ])
+        };
         let tls_color = pqc_dot_color(self.pqc_status);
         let tls_label = dot_lines(&[
             "TLS / PQC".to_string(),
@@ -364,5 +372,40 @@ mod tests {
         assert!(dot.ends_with("}\n"));
         assert!(!dot.contains("]; hacked -> pwned;"));
         assert!(dot.contains("\\\"]; hacked -\\> pwned; \\<tag\\> \\{rec\\|field\\}"));
+    }
+
+    #[test]
+    fn l2_alert_to_dot_never_prints_zero_ip_port() {
+        let mut sb = IncidentStoryboard {
+            alert_id: 7,
+            rule_id: "BASELINE_NEW_MAC".to_string(),
+            severity: Severity::Info,
+            hit_count: 1,
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 29, 71)),
+            dst_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            dst_port: 0,
+            first_seen_ns: 1_000,
+            last_seen_ns: 2_000,
+            title: "New LAN MAC observed".to_string(),
+            alert_summary: "first-seen MAC".to_string(),
+            process: None,
+            dns_domain: None,
+            tls_sni: None,
+            tls_version: None,
+            ja4: None,
+            pqc_status: None,
+            hrr_seen: None,
+            flow_packets: 1,
+            flow_bytes: 42,
+            beacon_samples: None,
+            beacon_avg_bytes: None,
+            beacon_score: None,
+            evidence_pcap: None,
+            summary_line: String::new(),
+        };
+        sb.render_summary_line();
+        let dot = sb.to_dot();
+        assert!(dot.contains("L2 Frame (BASELINE_NEW_MAC)"));
+        assert!(!dot.contains("0.0.0.0:0"));
     }
 }

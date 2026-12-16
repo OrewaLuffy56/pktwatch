@@ -553,6 +553,7 @@ fn run_full_source_pipeline_internal(
     let mut proto_analyzer = ProtocolAnalyzer::new(ReassemblerConfig::default());
     let mut correlation = CorrelationHub::with_mmdb_paths(&options.mmdb_paths);
     correlation.set_live_os_hints(options.is_live);
+    proto_analyzer.set_local_ips(correlation.local_ips().iter().copied());
     let mut alert_engine = AlertEngine::new(options.config.clone(), options.is_live);
     let mut slicer = EvidenceSlicer::new(options.evidence_dir.clone(), &options.config.slicer);
 

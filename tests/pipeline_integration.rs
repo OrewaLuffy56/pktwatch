@@ -2082,7 +2082,7 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
     assert_eq!(tls_flow.rtt_ns, Some(5_000_000));
     assert_eq!(tls_flow.sni.as_deref(), Some("pqc.example.com"));
 
-    // Render pipeline-produced snapshot across all 5 tabs in TestBackend
+    // Render pipeline-produced snapshot across all 6 tabs in TestBackend
     let mut app = AppState::new(final_snap, None);
     for tab in Tab::ALL {
         app.active_tab = tab;
@@ -3057,10 +3057,10 @@ fn phase2_ui_inspector_quick_filter_export_and_localhost_web_sse() {
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!app.filter_editing);
 
-    // Open Inspector and render all 5 tabs
+    // Open Inspector and render all 4 consolidated tabs
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Tree));
-    for sub_key in ['1', '2', '3', '4', '5'] {
+    for sub_key in ['1', '2', '3', '4'] {
         app.handle_key(KeyEvent::new(KeyCode::Char(sub_key), KeyModifiers::NONE));
         let mut term = Terminal::new(TestBackend::new(120, 35)).expect("term");
         term.draw(|f| render(f, &mut app)).expect("render subtab");
@@ -4058,7 +4058,7 @@ fn phase4_full_scope_network_topology_tui_tab6_inspector_and_web_dot() {
 
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Tree));
-    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     assert!(app.inspector_dot_visual);
     app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
     assert!(!app.inspector_dot_visual);
@@ -4123,6 +4123,373 @@ fn phase4_full_scope_network_topology_tui_tab6_inspector_and_web_dot() {
             !html.contains("innerHTML"),
             "must use strict DOM APIs without innerHTML"
         );
+    }
+    web.stop();
+}
+
+#[test]
+fn phase5_consolidated_inspector_dns_beacon_exclusions_l2_and_keepalive_pipeline() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use pktwatch::ui::web::WebServerHandle;
+    use pktwatch::ui::{InspectorTab, UiMode};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    let dir = TempDir::new().expect("tempdir");
+    let gw_mac = [0x00, 0x00, 0x0c, 0xaa, 0xbb, 0x01];
+    let local_mac = [0xa4, 0x83, 0xe7, 0x00, 0x00, 0x22];
+    let remote_lan_mac = [0x00, 0x02, 0xb3, 0x00, 0x00, 0x86];
+    let cast_mac = [0x3c, 0x5a, 0xb4, 0x00, 0x00, 0x71];
+
+    let local_ip = Ipv4Addr::new(192, 168, 29, 123);
+    let remote_lan_ip = Ipv4Addr::new(192, 168, 29, 86);
+    let cast_ip = Ipv4Addr::new(192, 168, 29, 71);
+    let ext_ip = Ipv4Addr::new(198, 51, 100, 77);
+    let dns_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let mdns_ip = Ipv4Addr::new(224, 0, 0, 251);
+    let ssdp_ip = Ipv4Addr::new(239, 255, 255, 250);
+
+    let mut cfg = Config::default();
+    cfg.baseline.enabled_in_live = true;
+    cfg.baseline.enabled_in_replay = true;
+    cfg.baseline.learning_window_secs = 0; // immediate new-MAC alert after warmup=0s
+
+    let mut raw_frames: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut ts = 1_000_000_000i64;
+
+    // 1. Baseline ARP so first-seen remote LAN MAC triggers BASELINE_NEW_MAC (L2-only dst_ip=0.0.0.0)
+    raw_frames.push((
+        ts,
+        build_ethernet_frame(
+            [0xff; 6],
+            remote_lan_mac,
+            0x0806,
+            &build_arp_payload(1, remote_lan_mac, remote_lan_ip, [0; 6], local_ip),
+        ),
+    ));
+    ts += 100_000_000;
+
+    // 2. DNS response mapping ONLY "tracker.c2.test" -> 198.51.100.77 (must NOT bleed onto 192.168.29.71!)
+    let dns_resp = build_dns_a_response(0x4242, "tracker.c2.test", ext_ip);
+    raw_frames.push((
+        ts,
+        make_eth_mac_udp(gw_mac, local_mac, dns_ip, local_ip, 53, 53111, &dns_resp),
+    ));
+    ts += 100_000_000;
+
+    // 3. Periodic multicast mDNS, SSDP, and port-8009 Cast traffic (12 bursts over 110s) -> NEVER flagged as beacon
+    for i in 0..12i64 {
+        let t = ts + i * 10_000_000_000;
+        raw_frames.push((
+            t,
+            make_eth_mac_udp(
+                remote_lan_mac,
+                [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb],
+                remote_lan_ip,
+                mdns_ip,
+                5353,
+                5353,
+                b"\x00\x00\x84\x00\x00\x00\x00\x00",
+            ),
+        ));
+        raw_frames.push((
+            t + 1_000_000,
+            make_eth_mac_udp(
+                local_mac,
+                [0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa],
+                local_ip,
+                ssdp_ip,
+                40000,
+                1900,
+                b"M-SEARCH * HTTP/1.1\r\n",
+            ),
+        ));
+        raw_frames.push((
+            t + 2_000_000,
+            make_eth_mac_tcp(
+                local_mac,
+                cast_mac,
+                local_ip,
+                cast_ip,
+                TcpOpts {
+                    src_port: 52000,
+                    dst_port: 8009,
+                    seq: 1 + u32::try_from(i).unwrap_or(0) * 16,
+                    ack: 1,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                b"CAST_PING_PACKET",
+            ),
+        ));
+    }
+
+    // 4. TCP connection to external 198.51.100.77:443 with outbound RTT (~25ms), Keep-Alive, peer reply, and true DupACK
+    let tcp_ts = ts + 130_000_000_000;
+    // SYN (c->s)
+    raw_frames.push((
+        tcp_ts,
+        make_eth_mac_tcp(
+            local_mac,
+            gw_mac,
+            local_ip,
+            ext_ip,
+            TcpOpts {
+                src_port: 55000,
+                dst_port: 443,
+                seq: 1000,
+                ack: 0,
+                flags: 0x02,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    // SYN-ACK (+25ms)
+    raw_frames.push((
+        tcp_ts + 25_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5000,
+                ack: 1001,
+                flags: 0x12,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    // Outbound client data "HELLO" -> Server ACK (+25ms)
+    raw_frames.push((
+        tcp_ts + 30_000_000,
+        make_eth_mac_tcp(
+            local_mac,
+            gw_mac,
+            local_ip,
+            ext_ip,
+            TcpOpts {
+                src_port: 55000,
+                dst_port: 443,
+                seq: 1001,
+                ack: 5001,
+                flags: 0x18,
+                window: 65535,
+            },
+            b"HELLO",
+        ),
+    ));
+    raw_frames.push((
+        tcp_ts + 55_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5001,
+                ack: 1006,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    // Inbound server data -> kernel ACK (+50us) must NOT drop SRTT to sub-ms!
+    raw_frames.push((
+        tcp_ts + 80_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5001,
+                ack: 1006,
+                flags: 0x18,
+                window: 65535,
+            },
+            b"SERVER_DATA",
+        ),
+    ));
+    raw_frames.push((
+        tcp_ts + 80_050_000,
+        make_eth_mac_tcp(
+            local_mac,
+            gw_mac,
+            local_ip,
+            ext_ip,
+            TcpOpts {
+                src_port: 55000,
+                dst_port: 443,
+                seq: 1006,
+                ack: 5012,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    // 0-byte Keep-Alive probe (seq=1005 == next_seq-1) -> Peer Reply ACK -> Genuine DupACK
+    raw_frames.push((
+        tcp_ts + 200_000_000,
+        make_eth_mac_tcp(
+            local_mac,
+            gw_mac,
+            local_ip,
+            ext_ip,
+            TcpOpts {
+                src_port: 55000,
+                dst_port: 443,
+                seq: 1005,
+                ack: 5012,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    raw_frames.push((
+        tcp_ts + 225_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5012,
+                ack: 1006,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    raw_frames.push((
+        tcp_ts + 250_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5012,
+                ack: 1006,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+
+    let packets: std::collections::VecDeque<RawPacket> = raw_frames
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, data))| RawPacket {
+            index: u64::try_from(i + 1).unwrap_or(1),
+            timestamp_ns: t,
+            link_type: LinkType::Ethernet,
+            interface: Some("wlan0".to_string()),
+            orig_len: u32::try_from(data.len()).unwrap_or(0),
+            data,
+        })
+        .collect();
+
+    let source = VecPacketSource {
+        link_type: LinkType::Ethernet,
+        packets,
+    };
+    let (ui_tx, ui_rx) = bounded(64);
+    let report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            config: cfg,
+            evidence_dir: dir.path().join("ev_p5"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: false,
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("phase5 pipeline");
+
+    let mut snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        snap = Some(s);
+    }
+    let snap = snap.expect("ui snapshot");
+
+    // Verify multicast / LAN discovery ports produced ZERO beacon alerts or evaluations
+    assert!(
+        report
+            .alerts
+            .iter()
+            .all(|a| a.rule_id != "C2_BEACON_SUSPECTED"),
+        "multicast/1900/5353/8009 must never fire C2_BEACON_SUSPECTED, got {:?}",
+        report.alerts
+    );
+    assert!(snap.beacons.is_empty());
+
+    // Verify L2 BASELINE_NEW_MAC exists cleanly and cast flow didn't get DNS bleed
+    let mac_alert = snap
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "BASELINE_NEW_MAC")
+        .expect("BASELINE_NEW_MAC alert");
+    assert_eq!(mac_alert.dns_domain, None);
+    assert!(!mac_alert.to_dot().contains("0.0.0.0:0"));
+
+    // Verify KEEP-ALIVE surfaced in Packet Info, DupACK preserved on true DupACK, and RTT stayed ~25ms (not 50us)
+    assert!(snap.packets.iter().any(|p| p.info.contains("[KEEP-ALIVE]")));
+    assert!(snap.packets.iter().any(|p| p.info.contains("[DUP-ACK]")));
+    let ext_flow = snap
+        .flows
+        .iter()
+        .find(|f| f.server_ip == IpAddr::V4(ext_ip) && f.server_port == 443)
+        .expect("ext flow");
+    assert_eq!(ext_flow.srtt_ns, Some(25_000_000));
+    assert_eq!(ext_flow.duplicate_acks, 1);
+
+    // Verify consolidated 4-tab Inspector + Tab 6 UI rendering
+    let mut app = AppState::new(snap.clone(), None);
+    app.active_tab = Tab::Packets;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Tree));
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Graph));
+    app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Graph));
+
+    // Verify web HTML uses L2 clean alert formatting without 0.0.0.0:0 literal
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = WebServerHandle::start(
+        0,
+        serde_json::to_string(&snap).expect("json"),
+        Arc::clone(&stop),
+    )
+    .expect("web");
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut html = String::new();
+        s.read_to_string(&mut html).unwrap();
+        assert!(html.contains("L2 ARP/MAC"));
     }
     web.stop();
 }

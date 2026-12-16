@@ -2,15 +2,18 @@ pub mod slicer;
 pub mod storyboard;
 pub mod topology;
 
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::attribution::{L4Proto as AttrL4Proto, ProcessAttributor, ProcessInfo};
+use crate::attribution::{
+    is_multicast_broadcast_or_unspecified, L4Proto as AttrL4Proto, ProcessAttributor, ProcessInfo,
+};
 use crate::config::Severity;
 use crate::decode::analyzer::{AppEvent, PacketAnalysis};
-use crate::decode::dns::DnsRdata;
+use crate::decode::dns::{DnsMessage, DnsRdata};
 use crate::decode::enrich::{iana_service_name, IpEnricher};
 use crate::decode::http::HttpKind;
 use crate::decode::pqc::{PqcAuditStatus, TlsFlowAudit};
@@ -266,17 +269,18 @@ struct SessionPathMeta {
 
 pub struct CorrelationHub {
     dns_ip_to_domain: BoundedMap<IpAddr, String>,
-    last_dns_by_client: BoundedMap<IpAddr, String>,
     tls_by_endpoints: BoundedMap<(IpAddr, IpAddr, u16), TlsFlowAudit>,
     flow_counters: BoundedMap<(IpAddr, IpAddr, u16), (u64, u64)>,
     beacons: BoundedMap<(IpAddr, IpAddr, u16), BeaconEvaluation>,
     tracked_flows: BoundedMap<SessionKey, TrackedFlow>,
     process_by_endpoint: BoundedMap<(IpAddr, IpAddr, u16), ProcessInfo>,
+    flow_process_side: BoundedMap<SessionKey, StreamDirection>,
     session_transcripts: BoundedMap<SessionKey, StreamTranscript>,
     session_swimlanes: BoundedMap<SessionKey, Vec<SwimlaneEvent>>,
     session_path_meta: BoundedMap<SessionKey, SessionPathMeta>,
     enricher: IpEnricher,
     topology: NetworkTopology,
+    explicit_os_hints_set: bool,
 }
 
 impl Default for CorrelationHub {
@@ -293,17 +297,18 @@ impl CorrelationHub {
     pub fn with_mmdb_paths(mmdb_paths: &[PathBuf]) -> Self {
         Self {
             dns_ip_to_domain: BoundedMap::new(MAX_CACHE_ENTRIES),
-            last_dns_by_client: BoundedMap::new(MAX_CACHE_ENTRIES),
             tls_by_endpoints: BoundedMap::new(MAX_CACHE_ENTRIES),
             flow_counters: BoundedMap::new(MAX_CACHE_ENTRIES),
             beacons: BoundedMap::new(MAX_CACHE_ENTRIES),
             tracked_flows: BoundedMap::new(MAX_CACHE_ENTRIES),
             process_by_endpoint: BoundedMap::new(MAX_CACHE_ENTRIES),
+            flow_process_side: BoundedMap::new(MAX_CACHE_ENTRIES),
             session_transcripts: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
             session_swimlanes: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
             session_path_meta: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
             enricher: IpEnricher::from_mmdb_paths(mmdb_paths),
             topology: NetworkTopology::new(),
+            explicit_os_hints_set: false,
         }
     }
 
@@ -315,6 +320,19 @@ impl CorrelationHub {
         if is_live {
             self.topology.enable_live_os_hints();
         }
+    }
+
+    pub fn set_os_hints(
+        &mut self,
+        default_gateway: Option<IpAddr>,
+        local_ips: impl IntoIterator<Item = IpAddr>,
+    ) {
+        self.topology.set_os_hints(default_gateway, local_ips);
+        self.explicit_os_hints_set = true;
+    }
+
+    pub fn local_ips(&self) -> &HashSet<IpAddr> {
+        self.topology.local_ips()
     }
 
     pub fn topology_snapshot(&self) -> NetworkTopologySnapshot {
@@ -356,6 +374,9 @@ impl CorrelationHub {
             || analysis.tcp_health.zero_window;
 
         let mut tags = Vec::new();
+        if analysis.tcp_health.keep_alive {
+            tags.push("KEEP-ALIVE");
+        }
         if analysis.tcp_health.retransmission {
             tags.push("RETRANS");
         }
@@ -697,18 +718,42 @@ impl CorrelationHub {
 
             if flow_proc_missing && (flow_packets <= 4 || flow_packets % 16 == 1) {
                 if let Some(ap) = attr_proto {
-                    let resolved = attributor
-                        .resolve(ap, flow_client_ip, flow_client_port)
-                        .or_else(|| attributor.resolve(ap, flow_server_ip, flow_server_port));
-                    if let Some(proc_info) = resolved {
+                    let local_ips = self.topology.local_ips();
+                    let strict_host_check = !local_ips.is_empty()
+                        && (attributor.is_system_attributor() || self.explicit_os_hints_set);
+                    let can_query = |ip: IpAddr| {
+                        !is_multicast_broadcast_or_unspecified(ip)
+                            && (!strict_host_check || ip.is_loopback() || local_ips.contains(&ip))
+                    };
+                    let client_proc = if can_query(flow_client_ip) {
+                        attributor.resolve(ap, flow_client_ip, flow_client_port)
+                    } else {
+                        None
+                    };
+                    let server_proc = if client_proc.is_none() && can_query(flow_server_ip) {
+                        attributor.resolve(ap, flow_server_ip, flow_server_port)
+                    } else {
+                        None
+                    };
+
+                    if let Some((proc_info, owner_side)) = client_proc
+                        .map(|p| (p, StreamDirection::ClientToServer))
+                        .or_else(|| server_proc.map(|p| (p, StreamDirection::ServerToClient)))
+                    {
                         if let Some(flow) = self.tracked_flows.get_mut(&session_key) {
                             flow.process = Some(proc_info.clone());
                         }
-                        let ep = (flow_client_ip, flow_server_ip, flow_server_port);
-                        let slot = self
-                            .process_by_endpoint
-                            .get_or_insert_with(ep, || proc_info.clone());
-                        *slot = proc_info;
+                        let side_slot = self
+                            .flow_process_side
+                            .get_or_insert_with(session_key, || owner_side);
+                        *side_slot = owner_side;
+                        if owner_side == StreamDirection::ClientToServer {
+                            let ep = (flow_client_ip, flow_server_ip, flow_server_port);
+                            let slot = self
+                                .process_by_endpoint
+                                .get_or_insert_with(ep, || proc_info.clone());
+                            *slot = proc_info;
+                        }
                     }
                 }
             }
@@ -764,36 +809,7 @@ impl CorrelationHub {
             for ev in &analysis.app_events {
                 match ev {
                     AppEvent::Dns(dns) => {
-                        if let Some(q) = dns.questions.first() {
-                            if !dns.is_response {
-                                let last = self
-                                    .last_dns_by_client
-                                    .get_or_insert_with(*src_ip, || q.name.clone());
-                                *last = q.name.clone();
-                            } else {
-                                let last = self
-                                    .last_dns_by_client
-                                    .get_or_insert_with(*dst_ip, || q.name.clone());
-                                *last = q.name.clone();
-                            }
-                        }
-                        for ans in &dns.answers {
-                            match ans.rdata {
-                                DnsRdata::A(v4) => {
-                                    let d = self
-                                        .dns_ip_to_domain
-                                        .get_or_insert_with(IpAddr::V4(v4), || ans.name.clone());
-                                    *d = ans.name.clone();
-                                }
-                                DnsRdata::Aaaa(v6) => {
-                                    let d = self
-                                        .dns_ip_to_domain
-                                        .get_or_insert_with(IpAddr::V6(v6), || ans.name.clone());
-                                    *d = ans.name.clone();
-                                }
-                                _ => {}
-                            }
-                        }
+                        self.record_dns_answers(dns);
                     }
                     AppEvent::TlsHandshake { audit, .. } => {
                         let key = (
@@ -828,8 +844,26 @@ impl CorrelationHub {
                     updated.pqc_status = Some(audit.status);
                     if updated.process.is_none() {
                         if let Some(ap) = attr_proto {
-                            updated.process =
-                                attributor.resolve(ap, updated.client_ip, updated.client_port);
+                            let local_ips = self.topology.local_ips();
+                            let strict_host_check = !local_ips.is_empty()
+                                && (attributor.is_system_attributor()
+                                    || self.explicit_os_hints_set);
+                            let can_query =
+                                !is_multicast_broadcast_or_unspecified(updated.client_ip)
+                                    && (!strict_host_check
+                                        || updated.client_ip.is_loopback()
+                                        || local_ips.contains(&updated.client_ip));
+                            if can_query {
+                                updated.process =
+                                    attributor.resolve(ap, updated.client_ip, updated.client_port);
+                                if updated.process.is_some() {
+                                    let side_slot =
+                                        self.flow_process_side.get_or_insert_with(tls_key, || {
+                                            StreamDirection::ClientToServer
+                                        });
+                                    *side_slot = StreamDirection::ClientToServer;
+                                }
+                            }
                         }
                     }
                     let slot = self
@@ -841,17 +875,76 @@ impl CorrelationHub {
 
             // Sync enriched process / SNI / ASN / Geo / PQC metadata into global NetworkTopology
             let dns_fallback = self.dns_ip_to_domain.get(&flow_server_ip).cloned();
+            let proc_side = self.flow_process_side.get(&session_key).copied();
             if let Some(tf) = self.tracked_flows.get(&session_key) {
                 let sni_ref = tf.sni.as_deref().or(dns_fallback.as_deref());
+                let (client_process, server_process) = match proc_side {
+                    Some(StreamDirection::ServerToClient) => (None, tf.process.as_ref()),
+                    _ => (tf.process.as_ref(), None),
+                };
                 self.topology.enrich_flow_meta(FlowMetaUpdate {
                     client_ip: tf.client_ip,
                     server_ip: tf.server_ip,
-                    process: tf.process.as_ref(),
+                    client_process,
+                    server_process,
                     sni: sni_ref,
                     asn_info: tf.asn_info.as_deref(),
                     country: tf.country.as_deref(),
                     pqc_status: tf.pqc_status,
                 });
+            }
+        }
+    }
+
+    fn record_dns_answers(&mut self, dns: &DnsMessage) {
+        let mut reverse_cname: HashMap<String, String> = HashMap::new();
+        for ans in &dns.answers {
+            if let DnsRdata::Cname(target) = &ans.rdata {
+                let owner = ans.name.trim_end_matches('.');
+                let tgt_lower = target.trim_end_matches('.').to_ascii_lowercase();
+                if !owner.is_empty() && !tgt_lower.is_empty() {
+                    reverse_cname.insert(tgt_lower, owner.to_string());
+                }
+            }
+        }
+
+        let resolve_alias = |raw_name: &str| -> String {
+            let mut cur = raw_name.trim_end_matches('.').to_string();
+            for _ in 0..8 {
+                let key = cur.to_ascii_lowercase();
+                if let Some(parent) = reverse_cname.get(&key) {
+                    if parent.eq_ignore_ascii_case(&cur) {
+                        break;
+                    }
+                    cur = parent.clone();
+                } else {
+                    break;
+                }
+            }
+            cur
+        };
+
+        for ans in &dns.answers {
+            match ans.rdata {
+                DnsRdata::A(v4) => {
+                    let domain = resolve_alias(&ans.name);
+                    if !domain.is_empty() {
+                        let slot = self
+                            .dns_ip_to_domain
+                            .get_or_insert_with(IpAddr::V4(v4), || domain.clone());
+                        *slot = domain;
+                    }
+                }
+                DnsRdata::Aaaa(v6) => {
+                    let domain = resolve_alias(&ans.name);
+                    if !domain.is_empty() {
+                        let slot = self
+                            .dns_ip_to_domain
+                            .get_or_insert_with(IpAddr::V6(v6), || domain.clone());
+                        *slot = domain;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -862,11 +955,8 @@ impl CorrelationHub {
         *slot = eval.clone();
     }
 
-    pub fn lookup_domain(&self, src_ip: IpAddr, dst_ip: IpAddr) -> Option<String> {
-        if let Some(domain) = self.dns_ip_to_domain.get(&dst_ip) {
-            return Some(domain.clone());
-        }
-        self.last_dns_by_client.get(&src_ip).cloned()
+    pub fn lookup_domain(&self, _src_ip: IpAddr, dst_ip: IpAddr) -> Option<String> {
+        self.dns_ip_to_domain.get(&dst_ip).cloned()
     }
 
     pub fn lookup_tls_sni(&self, src_ip: IpAddr, dst_ip: IpAddr, dst_port: u16) -> Option<String> {
@@ -934,8 +1024,7 @@ impl CorrelationHub {
             .get(&c.dst_ip)
             .cloned()
             .or_else(|| c.related_domain.clone())
-            .or_else(|| tls_audit.and_then(|t| t.sni.clone()))
-            .or_else(|| self.last_dns_by_client.get(&c.src_ip).cloned());
+            .or_else(|| tls_audit.and_then(|t| t.sni.clone()));
 
         let (flow_packets, flow_bytes) = self.flow_counters.get(&ep_key).copied().unwrap_or((0, 0));
 
@@ -947,11 +1036,22 @@ impl CorrelationHub {
                     .or_else(|| self.tracked_flows.get(&SessionKey::from_flow(fk, 17)))
                     .and_then(|tf| tf.process.clone())
                     .or_else(|| {
-                        attributor
-                            .resolve(AttrL4Proto::Tcp, fk.src_ip, fk.src_port)
-                            .or_else(|| {
-                                attributor.resolve(AttrL4Proto::Udp, fk.src_ip, fk.src_port)
-                            })
+                        let local_ips = self.topology.local_ips();
+                        let strict_host = !local_ips.is_empty()
+                            && (attributor.is_system_attributor() || self.explicit_os_hints_set);
+                        let can_query = !is_multicast_broadcast_or_unspecified(fk.src_ip)
+                            && (!strict_host
+                                || fk.src_ip.is_loopback()
+                                || local_ips.contains(&fk.src_ip));
+                        if can_query {
+                            attributor
+                                .resolve(AttrL4Proto::Tcp, fk.src_ip, fk.src_port)
+                                .or_else(|| {
+                                    attributor.resolve(AttrL4Proto::Udp, fk.src_ip, fk.src_port)
+                                })
+                        } else {
+                            None
+                        }
                     })
             })
             .or_else(|| self.process_by_endpoint.get(&ep_key).cloned());
@@ -989,5 +1089,138 @@ impl CorrelationHub {
         };
         sb.render_summary_line();
         sb
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attribution::NoopAttributor;
+    use crate::capture::LinkType;
+    use crate::decode::dns::{DnsAnswer, DnsQuestion, DnsRdata, DnsRecordType};
+    use crate::decode::tcp_reassembly::TcpHealthEvents;
+    use crate::decode::{DecodedPacket, L4Proto, LayerOffsets, NetworkInfo, TcpFlags, TcpMeta};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn make_tcp_analysis(
+        idx: u64,
+        ts_ns: i64,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        health: TcpHealthEvents,
+    ) -> PacketAnalysis {
+        PacketAnalysis {
+            decoded: DecodedPacket {
+                index: idx,
+                raw_len: 54,
+                link_type: LinkType::Ethernet,
+                interface: Some("wlan0".to_string()),
+                timestamp_ns: ts_ns,
+                src_mac: None,
+                dst_mac: None,
+                vlan_ids: Vec::new(),
+                network: Some(NetworkInfo::Ip {
+                    src_ip: IpAddr::V4(src_ip),
+                    dst_ip: IpAddr::V4(dst_ip),
+                    version: 4,
+                    ttl: 64,
+                    proto: L4Proto::Tcp,
+                }),
+                transport: Some(TransportInfo::Tcp(TcpMeta {
+                    src_port,
+                    dst_port,
+                    seq: 100,
+                    ack_num: 200,
+                    data_offset: 5,
+                    window: 65535,
+                    flags: TcpFlags {
+                        ack: true,
+                        ..TcpFlags::default()
+                    },
+                })),
+                payload: Vec::new(),
+                layer_offsets: LayerOffsets::default(),
+            },
+            tcp_health: health,
+            reassembled_bytes: Vec::new(),
+            quic: None,
+            app_events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ip_exact_dns_with_cname_never_bleeds_and_keepalive_not_anomalous() {
+        let mut hub = CorrelationHub::new();
+        let client_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 29, 123));
+        let dns_msg = DnsMessage {
+            id: 0x1234,
+            is_response: true,
+            opcode: 0,
+            rcode: 0,
+            questions: vec![DnsQuestion {
+                name: "alias.example.org".to_string(),
+                qtype: DnsRecordType::A,
+                qclass: 1,
+                span: None,
+            }],
+            answers: vec![
+                DnsAnswer {
+                    name: "alias.example.org".to_string(),
+                    rtype: DnsRecordType::Cname,
+                    rclass: 1,
+                    ttl: 60,
+                    rdata: DnsRdata::Cname("edge.cdn.example.org".to_string()),
+                    span: None,
+                },
+                DnsAnswer {
+                    name: "edge.cdn.example.org".to_string(),
+                    rtype: DnsRecordType::A,
+                    rclass: 1,
+                    ttl: 60,
+                    rdata: DnsRdata::A(Ipv4Addr::new(198, 51, 100, 55)),
+                    span: None,
+                },
+            ],
+        };
+        hub.record_dns_answers(&dns_msg);
+
+        // CNAME chain maps resolved IP to root queried alias, while unrelated IPs return None
+        assert_eq!(
+            hub.lookup_domain(client_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55)))
+                .as_deref(),
+            Some("alias.example.org")
+        );
+        assert_eq!(
+            hub.lookup_domain(client_ip, IpAddr::V4(Ipv4Addr::new(192, 168, 29, 71))),
+            None,
+            "unrelated LAN IP must never inherit previous DNS resolution"
+        );
+        assert_eq!(
+            hub.lookup_domain(
+                client_ip,
+                IpAddr::V6("ff02::fb".parse::<Ipv6Addr>().expect("v6"))
+            ),
+            None
+        );
+
+        // Swimlane label marks Keep-Alive cleanly without setting is_anomaly = true
+        let ka_pkt = make_tcp_analysis(
+            1,
+            1_000_000_000,
+            Ipv4Addr::new(192, 168, 29, 123),
+            51000,
+            Ipv4Addr::new(198, 51, 100, 55),
+            443,
+            TcpHealthEvents {
+                keep_alive: true,
+                ..TcpHealthEvents::default()
+            },
+        );
+        hub.observe(&ka_pkt, &NoopAttributor);
+        let (lbl, _, is_anomaly) = CorrelationHub::build_swimlane_label_detail(&ka_pkt);
+        assert!(lbl.contains("KEEP-ALIVE"));
+        assert!(!is_anomaly);
     }
 }

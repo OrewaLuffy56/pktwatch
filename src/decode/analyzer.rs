@@ -59,6 +59,10 @@ impl ProtocolAnalyzer {
         }
     }
 
+    pub fn set_local_ips(&mut self, local_ips: impl IntoIterator<Item = std::net::IpAddr>) {
+        self.reassembler.set_local_ips(local_ips);
+    }
+
     pub fn process_packet(&mut self, decoded: DecodedPacket) -> PacketAnalysis {
         let mut tcp_health = TcpHealthEvents::default();
         let mut reassembled_bytes = Vec::new();

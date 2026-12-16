@@ -485,6 +485,26 @@ pub fn lookup_oui_vendor(mac: [u8; 6]) -> Option<&'static str> {
     }
 }
 
+pub fn is_multicast_or_broadcast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_multicast() || v4.is_broadcast(),
+            None => v6.is_multicast(),
+        },
+    }
+}
+
+pub fn is_unattributable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+            None => v6.is_unspecified() || v6.is_multicast(),
+        },
+    }
+}
+
 pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -610,6 +630,16 @@ pub fn orient_flow_endpoints(
         responder_ip: src_ip,
         responder_port: src_port,
     };
+
+    // 0. Multicast/broadcast addresses are always responders (prevents mDNS/SSDP replies flipping)
+    let src_mcast = is_multicast_or_broadcast_ip(src_ip);
+    let dst_mcast = is_multicast_or_broadcast_ip(dst_ip);
+    if dst_mcast && !src_mcast {
+        return forward;
+    }
+    if src_mcast && !dst_mcast {
+        return reverse;
+    }
 
     // 1a. Explicit TCP SYN / SYN-ACK handshake signals
     if let Some(TransportInfo::Tcp(t)) = &analysis.decoded.transport {
@@ -923,7 +953,8 @@ impl Default for NetworkTopology {
 pub struct FlowMetaUpdate<'a> {
     pub client_ip: IpAddr,
     pub server_ip: IpAddr,
-    pub process: Option<&'a ProcessInfo>,
+    pub client_process: Option<&'a ProcessInfo>,
+    pub server_process: Option<&'a ProcessInfo>,
     pub sni: Option<&'a str>,
     pub asn_info: Option<&'a str>,
     pub country: Option<&'a str>,
@@ -1310,18 +1341,23 @@ impl NetworkTopology {
 
                 let init_id = orientation.initiator_ip.to_string();
                 let resp_id = orientation.responder_ip.to_string();
-                let media_by_port = is_media_port(orientation.responder_port)
-                    || matches!(orientation.initiator_port, 1900 | 5353);
+                let media_by_port = is_media_port(orientation.responder_port);
                 let iot_by_port = is_iot_port(orientation.responder_port);
                 let server_by_port = is_known_service_port(orientation.responder_port)
                     && !is_media_port(orientation.responder_port)
                     && !is_iot_port(orientation.responder_port);
                 let media_by_sni = sni_found.as_deref().is_some_and(is_streaming_sni);
 
-                // Safe L2 MAC Binding for src_ip (only when LAN/non-global AND not a gateway MAC)
+                let is_icmp = matches!(proto, L4Proto::Icmp | L4Proto::Other(58));
+                let mcast_or_bcast = is_multicast_or_broadcast_ip(orientation.responder_ip)
+                    || is_multicast_or_broadcast_ip(orientation.initiator_ip)
+                    || is_multicast_or_broadcast_ip(*dst_ip);
+
+                // Safe L2 MAC Binding for src_ip (only when LAN/non-global, not multicast/bcast, AND not a gateway MAC)
                 let src_mac_bind = analysis.decoded.src_mac.filter(|&mac| {
                     is_unicast_mac(mac)
                         && is_local_or_private_ip(*src_ip)
+                        && !is_multicast_or_broadcast_ip(*src_ip)
                         && !self.routed_gateway_macs.contains_key(&mac)
                 });
                 let pkt_src_id = src_ip.to_string();
@@ -1341,26 +1377,23 @@ impl NetworkTopology {
                 }
 
                 // Update logical initiator & responder roles and metadata
+                // Never stamp remote SNI or streaming/media classification onto initiator (`SRC`) nodes!
                 {
                     let init_node =
                         self.ensure_node(&init_id, Some(orientation.initiator_ip), ts_ns);
-                    init_node.l3_initiated = true;
+                    if !is_multicast_or_broadcast_ip(orientation.initiator_ip) {
+                        init_node.l3_initiated = true;
+                    }
                     if is_new_flow {
                         init_node.flow_count = init_node.flow_count.saturating_add(1);
-                    }
-                    if matches!(orientation.initiator_port, 1900 | 5353) || media_by_sni {
-                        init_node.has_media_signal = true;
-                    }
-                    if let Some(sni) = &sni_found {
-                        if init_node.primary_sni.is_none() {
-                            init_node.primary_sni = Some(sni.clone());
-                        }
                     }
                 }
                 {
                     let resp_node =
                         self.ensure_node(&resp_id, Some(orientation.responder_ip), ts_ns);
-                    resp_node.l3_responded = true;
+                    if !is_icmp && !mcast_or_bcast {
+                        resp_node.l3_responded = true;
+                    }
                     if is_new_flow {
                         resp_node.flow_count = resp_node.flow_count.saturating_add(1);
                     }
@@ -1398,25 +1431,41 @@ impl NetworkTopology {
         }
     }
 
+    fn is_local_attribution_eligible(&self, ip: IpAddr) -> bool {
+        if is_unattributable_ip(ip) {
+            return false;
+        }
+        if ip.is_loopback() {
+            return true;
+        }
+        if self.local_interface_ips.is_empty() {
+            !is_global_public_ip(ip)
+        } else {
+            self.local_interface_ips.contains(&ip)
+        }
+    }
+
     pub fn enrich_flow_meta(&mut self, meta: FlowMetaUpdate<'_>) {
         let c_id = meta.client_ip.to_string();
         let s_id = meta.server_ip.to_string();
+        let c_eligible = self.is_local_attribution_eligible(meta.client_ip);
+        let s_eligible = self.is_local_attribution_eligible(meta.server_ip);
 
         if let Some(c_node) = self.nodes.get_mut(&c_id) {
-            if let Some(proc) = meta.process {
-                c_node.process = Some(proc.clone());
-                c_node.is_local_host = true;
-            }
-            if let Some(s) = meta.sni {
-                if is_streaming_sni(s) {
-                    c_node.has_media_signal = true;
-                }
-                if c_node.primary_sni.is_none() {
-                    c_node.primary_sni = Some(s.to_string());
+            if c_eligible {
+                if let Some(proc) = meta.client_process {
+                    c_node.process = Some(proc.clone());
+                    c_node.is_local_host = true;
                 }
             }
         }
         if let Some(s_node) = self.nodes.get_mut(&s_id) {
+            if s_eligible {
+                if let Some(proc) = meta.server_process {
+                    s_node.process = Some(proc.clone());
+                    s_node.is_local_host = true;
+                }
+            }
             if let Some(s) = meta.sni {
                 if is_streaming_sni(s) {
                     s_node.has_media_signal = true;
@@ -1451,14 +1500,19 @@ impl NetworkTopology {
         let s_id = src_ip.to_string();
         let d_id = dst_ip.to_string();
         if is_new {
-            if let Some(n) = self.nodes.get_mut(&s_id) {
-                n.alert_count = n.alert_count.saturating_add(1);
+            if !src_ip.is_unspecified() {
+                if let Some(n) = self.nodes.get_mut(&s_id) {
+                    n.alert_count = n.alert_count.saturating_add(1);
+                }
             }
-            if d_id != s_id {
+            if !dst_ip.is_unspecified() && d_id != s_id {
                 if let Some(n) = self.nodes.get_mut(&d_id) {
                     n.alert_count = n.alert_count.saturating_add(1);
                 }
             }
+        }
+        if src_ip.is_unspecified() || dst_ip.is_unspecified() {
+            return;
         }
         let edge_opt = if self.edges.contains_key(&(s_id.clone(), d_id.clone())) {
             self.edges.get_mut(&(s_id, d_id))
@@ -1688,13 +1742,81 @@ fn detect_live_default_gateway_ip() -> Option<IpAddr> {
     }
 }
 
-fn detect_live_local_ips() -> HashSet<IpAddr> {
+pub(crate) fn parse_proc_fib_trie_local_ips(content: &str) -> HashSet<IpAddr> {
     let mut ips = HashSet::new();
+    let mut candidate: Option<Ipv4Addr> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(ip_str) = trimmed
+            .strip_prefix("|-- ")
+            .or_else(|| trimmed.strip_prefix("+-- "))
+        {
+            candidate = ip_str.trim().parse::<Ipv4Addr>().ok();
+        } else if trimmed.ends_with("/32 host LOCAL") {
+            if let Some(ip) = candidate.take() {
+                if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() {
+                    ips.insert(IpAddr::V4(ip));
+                }
+            }
+        } else if !trimmed.starts_with('/') {
+            candidate = None;
+        }
+    }
+    ips
+}
+
+pub(crate) fn parse_proc_if_inet6(content: &str) -> HashSet<IpAddr> {
+    let mut ips = HashSet::new();
+    for line in content.lines() {
+        let Some(hex) = line.split_whitespace().next() else {
+            continue;
+        };
+        if hex.len() != 32 {
+            continue;
+        }
+        let mut octets = [0u8; 16];
+        let mut ok = true;
+        for (i, slot) in octets.iter_mut().enumerate() {
+            let start = i.saturating_mul(2);
+            let end = start.saturating_add(2);
+            let Some(chunk) = hex.get(start..end) else {
+                ok = false;
+                break;
+            };
+            let Ok(byte) = u8::from_str_radix(chunk, 16) else {
+                ok = false;
+                break;
+            };
+            *slot = byte;
+        }
+        if ok {
+            let v6 = std::net::Ipv6Addr::from(octets);
+            if !v6.is_unspecified() && !v6.is_multicast() {
+                ips.insert(IpAddr::V6(v6));
+            }
+        }
+    }
+    ips
+}
+
+pub(crate) fn detect_live_local_ips() -> HashSet<IpAddr> {
+    let mut ips = HashSet::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(fib) = std::fs::read_to_string("/proc/net/fib_trie") {
+            ips.extend(parse_proc_fib_trie_local_ips(&fib));
+        }
+        if let Ok(inet6) = std::fs::read_to_string("/proc/net/if_inet6") {
+            ips.extend(parse_proc_if_inet6(&inet6));
+        }
+    }
     #[cfg(feature = "live-capture")]
-    if let Ok(devices) = pcap::Device::list() {
-        for dev in devices {
-            for addr in dev.addresses {
-                ips.insert(addr.addr);
+    if crate::capture::live::ensure_npcap_ready().is_ok() {
+        if let Ok(devices) = pcap::Device::list() {
+            for dev in devices {
+                for addr in dev.addresses {
+                    ips.insert(addr.addr);
+                }
             }
         }
     }
@@ -1940,7 +2062,8 @@ mod tests {
         topo.enrich_flow_meta(FlowMetaUpdate {
             client_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 50)),
             server_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 2, 50)),
-            process: None,
+            client_process: None,
+            server_process: None,
             sni: Some("evil\"<test>{x|y}.youtube.com"),
             asn_info: Some("AS15169 Google"),
             country: Some("US"),
@@ -1953,5 +2076,174 @@ mod tests {
         assert!(dot.contains("subgraph cluster_gateway"));
         assert!(dot.contains("subgraph cluster_destinations"));
         assert!(dot.contains("\\\"\\<test\\>\\{x\\|y\\}"));
+    }
+
+    fn make_eth_ipv4_udp(
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = u16::try_from(8 + payload.len()).unwrap_or(8);
+        let mut udp = Vec::with_capacity(usize::from(udp_len));
+        udp.extend_from_slice(&src_port.to_be_bytes());
+        udp.extend_from_slice(&dst_port.to_be_bytes());
+        udp.extend_from_slice(&udp_len.to_be_bytes());
+        udp.extend_from_slice(&0u16.to_be_bytes());
+        udp.extend_from_slice(payload);
+
+        let ip_len = u16::try_from(20 + udp.len()).unwrap_or(u16::MAX);
+        let mut ip = vec![0x45, 0x00];
+        ip.extend_from_slice(&ip_len.to_be_bytes());
+        ip.extend_from_slice(&[0x00, 0x01, 0x40, 0x00, 64, 17, 0, 0]);
+        ip.extend_from_slice(&src_ip.octets());
+        ip.extend_from_slice(&dst_ip.octets());
+        ip.extend_from_slice(&udp);
+
+        let mut frame = Vec::with_capacity(14 + ip.len());
+        frame.extend_from_slice(&dst_mac);
+        frame.extend_from_slice(&src_mac);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        frame.extend_from_slice(&ip);
+        frame
+    }
+
+    fn make_eth_icmp(
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        icmp_type: u8,
+    ) -> Vec<u8> {
+        let icmp = [icmp_type, 0, 0, 0, 0, 1, 0, 1];
+        let ip_len = u16::try_from(20 + icmp.len()).unwrap_or(28);
+        let mut ip = vec![0x45, 0x00];
+        ip.extend_from_slice(&ip_len.to_be_bytes());
+        ip.extend_from_slice(&[0x00, 0x01, 0x40, 0x00, 64, 1, 0, 0]);
+        ip.extend_from_slice(&src_ip.octets());
+        ip.extend_from_slice(&dst_ip.octets());
+        ip.extend_from_slice(&icmp);
+
+        let mut frame = Vec::with_capacity(14 + ip.len());
+        frame.extend_from_slice(&dst_mac);
+        frame.extend_from_slice(&src_mac);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        frame.extend_from_slice(&ip);
+        frame
+    }
+
+    #[test]
+    fn remote_sni_does_not_classify_src_and_multicast_icmp_never_promote_both_and_l2_alert_skipped()
+    {
+        let gw_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x01];
+        let lan_mac = [0xa4, 0x83, 0xe7, 0x00, 0x00, 0x01];
+        let lan_ip = Ipv4Addr::new(192, 168, 29, 123);
+        let yt_ip = Ipv4Addr::new(142, 250, 190, 14);
+        let mcast_mdns = Ipv4Addr::new(224, 0, 0, 251);
+        let other_lan = Ipv4Addr::new(192, 168, 29, 86);
+
+        let mut topo = NetworkTopology::new();
+        topo.set_os_hints(
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 29, 1))),
+            [IpAddr::V4(lan_ip)],
+        );
+        let mut analyzer = ProtocolAnalyzer::new(ReassemblerConfig::default());
+
+        // 1. Client talks HTTPS to YouTube + enrichment with remote streaming SNI
+        observe_bytes(
+            &mut topo,
+            &mut analyzer,
+            1,
+            1_000_000_000,
+            make_eth_ipv4_tcp(lan_mac, gw_mac, lan_ip, yt_ip, 51000, 443, 0x02, &[]),
+        );
+        topo.enrich_flow_meta(FlowMetaUpdate {
+            client_ip: IpAddr::V4(lan_ip),
+            server_ip: IpAddr::V4(yt_ip),
+            client_process: Some(&ProcessInfo {
+                pid: 4242,
+                uid: 1000,
+                comm: "brave".to_string(),
+                exe_path: None,
+                cmdline: None,
+            }),
+            server_process: None,
+            sni: Some("rr1---sn-example.googlevideo.com"),
+            asn_info: Some("AS15169 Google"),
+            country: Some("US"),
+            pqc_status: Some(PqcAuditStatus::PqcProtected),
+        });
+
+        // 2. Client receives mDNS/ICMP and another LAN host .86 sends mDNS to 224.0.0.251
+        observe_bytes(
+            &mut topo,
+            &mut analyzer,
+            2,
+            2_000_000_000,
+            make_eth_ipv4_udp(
+                [0xde, 0xad, 0, 0, 0, 1],
+                [0x01, 0, 0x5e, 0, 0, 0xfb],
+                other_lan,
+                mcast_mdns,
+                5353,
+                5353,
+                b"\x00\x00\x84\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            ),
+        );
+        observe_bytes(
+            &mut topo,
+            &mut analyzer,
+            3,
+            3_000_000_000,
+            make_eth_icmp(gw_mac, lan_mac, yt_ip, lan_ip, 0),
+        );
+        observe_bytes(
+            &mut topo,
+            &mut analyzer,
+            4,
+            4_000_000_000,
+            make_eth_icmp(lan_mac, gw_mac, lan_ip, yt_ip, 8),
+        );
+
+        // 3. L2-only alert targeting 0.0.0.0 must be skipped in record_alert
+        topo.record_alert(
+            IpAddr::V4(other_lan),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            Severity::Info,
+            true,
+        );
+
+        let snap = topo.snapshot();
+        assert_eq!(
+            snap.bidirectional_count, 0,
+            "multicast and ICMP must never promote LAN nodes into Both"
+        );
+        let src_node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == "192.168.29.123")
+            .expect("lan src");
+        assert_eq!(src_node.role, TrafficRole::Source);
+        assert_eq!(
+            src_node.primary_sni, None,
+            "remote server SNI must NEVER be attached to client SRC node"
+        );
+        assert_eq!(src_node.category, DeviceCategory::LocalHost);
+        assert!(snap.nodes.iter().all(|n| n.id != "0.0.0.0"));
+
+        let yt_node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == "142.250.190.14")
+            .expect("yt dst");
+        assert_eq!(yt_node.role, TrafficRole::Destination);
+        assert_eq!(yt_node.category, DeviceCategory::MediaStreaming);
+        assert_eq!(
+            yt_node.primary_sni.as_deref(),
+            Some("rr1---sn-example.googlevideo.com")
+        );
     }
 }

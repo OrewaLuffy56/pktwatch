@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
 use crate::decode::TcpMeta;
+use crate::incident::topology::is_known_service_port;
 
 pub const DEFAULT_MAX_FLOWS: usize = 10_000;
 pub const DEFAULT_MAX_STREAM_BYTES: usize = 16 * 1024;
@@ -33,6 +34,7 @@ pub struct TcpHealthEvents {
     pub duplicate_ack: bool,
     pub out_of_order: bool,
     pub zero_window: bool,
+    pub keep_alive: bool,
     pub handshake_rtt_ns: Option<i64>,
     pub srtt_ns: Option<i64>,
     pub rtt_jitter_ns: Option<i64>,
@@ -53,6 +55,9 @@ struct StreamState {
     total_buffered_bytes: usize,
     last_ack: Option<u32>,
     last_window: Option<u16>,
+    last_ack_seq: Option<u32>,
+    is_outbound_client: Option<bool>,
+    pending_keep_alive_reply: bool,
     fin_or_rst_seen: bool,
     pending_syn: Option<(u32, i64)>,
     pending_data_rtt: Option<(u32, i64)>,
@@ -77,6 +82,9 @@ impl StreamState {
             total_buffered_bytes: 0,
             last_ack: None,
             last_window: None,
+            last_ack_seq: None,
+            is_outbound_client: None,
+            pending_keep_alive_reply: false,
             fin_or_rst_seen: false,
             pending_syn: None,
             pending_data_rtt: None,
@@ -100,6 +108,8 @@ impl StreamState {
         self.total_buffered_bytes = 0;
         self.last_ack = None;
         self.last_window = None;
+        self.last_ack_seq = None;
+        self.pending_keep_alive_reply = false;
         self.fin_or_rst_seen = false;
         self.pending_syn = Some((isn, ts_ns));
         self.pending_data_rtt = None;
@@ -160,6 +170,7 @@ pub struct TcpReassembler {
     config: ReassemblerConfig,
     flows: HashMap<FlowKey, StreamState>,
     lru_queue: VecDeque<(FlowKey, u64)>,
+    local_ips: HashSet<IpAddr>,
     next_gen: u64,
     evicted_flows: u64,
     total_retransmissions: u64,
@@ -179,12 +190,61 @@ impl TcpReassembler {
             config,
             flows: HashMap::new(),
             lru_queue: VecDeque::new(),
+            local_ips: HashSet::new(),
             next_gen: 1,
             evicted_flows: 0,
             total_retransmissions: 0,
             total_duplicate_acks: 0,
             total_out_of_order: 0,
         }
+    }
+
+    pub fn set_local_ips(&mut self, local_ips: impl IntoIterator<Item = IpAddr>) {
+        self.local_ips = local_ips.into_iter().collect();
+    }
+
+    fn is_local_ip(&self, ip: IpAddr) -> bool {
+        ip.is_loopback() || self.local_ips.contains(&ip)
+    }
+
+    fn determine_is_outbound(
+        &self,
+        key: FlowKey,
+        tcp: &TcpMeta,
+        current: Option<bool>,
+        reverse: Option<bool>,
+    ) -> bool {
+        if tcp.flags.is_syn_only() {
+            return true;
+        }
+        if tcp.flags.is_syn_ack() {
+            return false;
+        }
+        if let Some(dir) = current {
+            return dir;
+        }
+        if let Some(rev_dir) = reverse {
+            return !rev_dir;
+        }
+        if !self.local_ips.is_empty() {
+            let src_local = self.is_local_ip(key.src_ip);
+            let dst_local = self.is_local_ip(key.dst_ip);
+            if src_local && !dst_local {
+                return true;
+            }
+            if dst_local && !src_local {
+                return false;
+            }
+        }
+        let src_svc = is_known_service_port(key.src_port);
+        let dst_svc = is_known_service_port(key.dst_port);
+        if dst_svc && !src_svc {
+            return true;
+        }
+        if src_svc && !dst_svc {
+            return false;
+        }
+        true
     }
 
     fn alloc_gen(&mut self) -> u64 {
@@ -284,6 +344,93 @@ impl TcpReassembler {
 
         self.lru_queue.push_back((key, gen));
 
+        let cur_dir = self.flows.get(&key).and_then(|s| s.is_outbound_client);
+        let rev_dir = self
+            .flows
+            .get(&key.reverse())
+            .and_then(|s| s.is_outbound_client);
+        let is_outbound = self.determine_is_outbound(key, tcp, cur_dir, rev_dir);
+        if let Some(state) = self.flows.get_mut(&key) {
+            state.is_outbound_client = Some(is_outbound);
+            state.last_seen_ns = ts_ns;
+            state.gen = gen;
+        }
+        if let Some(rev_state) = self.flows.get_mut(&key.reverse()) {
+            if tcp.flags.is_syn_only()
+                || tcp.flags.is_syn_ack()
+                || rev_state.is_outbound_client.is_none()
+            {
+                rev_state.is_outbound_client = Some(!is_outbound);
+            }
+        }
+
+        if tcp.window == 0 && tcp.flags.ack && !tcp.flags.syn && !tcp.flags.rst {
+            events.zero_window = true;
+        }
+
+        let is_pure_ctrl_ack = tcp.flags.ack && !tcp.flags.syn && !tcp.flags.fin && !tcp.flags.rst;
+
+        // 1. Detect 0-byte or 1-byte TCP Keep-Alive probes BEFORE DupACK, RTT, and Retransmission checks
+        let is_keep_alive_probe = is_pure_ctrl_ack
+            && payload.len() <= 1
+            && self
+                .flows
+                .get(&key)
+                .and_then(|s| s.next_seq)
+                .is_some_and(|next_seq| tcp.seq == next_seq.wrapping_sub(1));
+
+        if is_keep_alive_probe {
+            if let Some(state) = self.flows.get_mut(&key) {
+                state.pending_keep_alive_reply = false;
+                state.last_ack = Some(tcp.ack_num);
+                state.last_window = Some(tcp.window);
+                if payload.is_empty() {
+                    state.last_ack_seq = Some(tcp.seq);
+                }
+            }
+            events.keep_alive = true;
+            if let Some(rev_state) = self.flows.get_mut(&key.reverse()) {
+                rev_state.pending_keep_alive_reply = true;
+            } else if self.flows.len() < self.config.max_flows {
+                let rev_gen = self.alloc_gen();
+                let mut rev = StreamState::new(ts_ns, rev_gen);
+                rev.is_outbound_client = Some(!is_outbound);
+                rev.pending_keep_alive_reply = true;
+                self.flows.insert(key.reverse(), rev);
+                self.lru_queue.push_back((key.reverse(), rev_gen));
+            }
+            return TcpIngestOutcome {
+                health: events,
+                contiguous_bytes,
+            };
+        }
+
+        // 2. Check one-shot Keep-Alive reply ACK in opposite direction BEFORE DupACK & RTT checks
+        let is_pure_zero_ack = is_pure_ctrl_ack && payload.is_empty();
+        if let Some(state) = self.flows.get_mut(&key) {
+            if state.pending_keep_alive_reply {
+                let seq_ok = match state.next_seq {
+                    Some(next_seq) => tcp.seq.wrapping_sub(next_seq) as i32 == 0,
+                    None => state.last_ack_seq.is_none_or(|s| s == tcp.seq),
+                };
+                let ack_unchanged = state.last_ack.is_none_or(|a| a == tcp.ack_num);
+                state.pending_keep_alive_reply = false;
+                if is_pure_zero_ack && seq_ok && ack_unchanged {
+                    state.last_ack = Some(tcp.ack_num);
+                    state.last_window = Some(tcp.window);
+                    state.last_ack_seq = Some(tcp.seq);
+                    events.keep_alive = true;
+                    return TcpIngestOutcome {
+                        health: events,
+                        contiguous_bytes,
+                    };
+                }
+            }
+        }
+
+        // 3. Outbound-only RTT measurement:
+        //    - SYN -> SYN-ACK handshake RTT
+        //    - Outbound client->server data -> inbound server->client ACK
         let mut measured_hs_rtt_ns = None;
         let mut measured_srtt_ns = None;
         let mut measured_jitter_ns = None;
@@ -303,13 +450,15 @@ impl TcpReassembler {
             }
         } else if tcp.flags.ack && !tcp.flags.syn && !tcp.flags.rst {
             if let Some(rev_state) = self.flows.get_mut(&key.reverse()) {
-                if let Some((end_seq, sent_ts_ns)) = rev_state.pending_data_rtt {
-                    if (tcp.ack_num.wrapping_sub(end_seq) as i32) >= 0 && ts_ns >= sent_ts_ns {
-                        let rtt = ts_ns.saturating_sub(sent_ts_ns);
-                        rev_state.record_rtt_sample(rtt);
-                        rev_state.pending_data_rtt = None;
-                        measured_srtt_ns = rev_state.srtt_ns;
-                        measured_jitter_ns = rev_state.rttvar_ns;
+                if rev_state.is_outbound_client == Some(true) {
+                    if let Some((end_seq, sent_ts_ns)) = rev_state.pending_data_rtt {
+                        if (tcp.ack_num.wrapping_sub(end_seq) as i32) >= 0 && ts_ns >= sent_ts_ns {
+                            let rtt = ts_ns.saturating_sub(sent_ts_ns);
+                            rev_state.record_rtt_sample(rtt);
+                            rev_state.pending_data_rtt = None;
+                            measured_srtt_ns = rev_state.srtt_ns;
+                            measured_jitter_ns = rev_state.rttvar_ns;
+                        }
                     }
                 }
             }
@@ -321,8 +470,6 @@ impl TcpReassembler {
                 contiguous_bytes,
             };
         };
-        state.last_seen_ns = ts_ns;
-        state.gen = gen;
 
         if let Some(hs_rtt) = measured_hs_rtt_ns {
             state.handshake_rtt_ns = Some(hs_rtt);
@@ -333,10 +480,6 @@ impl TcpReassembler {
         }
         if let Some(jit) = measured_jitter_ns {
             events.rtt_jitter_ns = Some(jit);
-        }
-
-        if tcp.window == 0 && tcp.flags.ack && !tcp.flags.syn && !tcp.flags.rst {
-            events.zero_window = true;
         }
 
         if tcp.flags.syn {
@@ -356,8 +499,7 @@ impl TcpReassembler {
         }
 
         // Duplicate ACK tracking on pure ACKs
-        if tcp.flags.ack && !tcp.flags.syn && !tcp.flags.fin && !tcp.flags.rst && payload.is_empty()
-        {
+        if is_pure_zero_ack {
             if state.last_ack == Some(tcp.ack_num) && state.last_window == Some(tcp.window) {
                 state.duplicate_acks = state.duplicate_acks.saturating_add(1);
                 self.total_duplicate_acks = self.total_duplicate_acks.saturating_add(1);
@@ -365,9 +507,11 @@ impl TcpReassembler {
             }
             state.last_ack = Some(tcp.ack_num);
             state.last_window = Some(tcp.window);
+            state.last_ack_seq = Some(tcp.seq);
         } else if tcp.flags.ack {
             state.last_ack = Some(tcp.ack_num);
             state.last_window = Some(tcp.window);
+            state.last_ack_seq = Some(tcp.seq);
         }
 
         if payload.is_empty() {
@@ -389,7 +533,7 @@ impl TcpReassembler {
         let diff = tcp.seq.wrapping_sub(next_seq) as i32;
 
         if diff == 0 {
-            if state.pending_data_rtt.is_none() {
+            if is_outbound && state.pending_data_rtt.is_none() {
                 state.pending_data_rtt = Some((tcp.seq.wrapping_add(seg_len_u32), ts_ns));
             }
             Self::append_bounded(state, payload, self.config.max_stream_bytes);
@@ -519,5 +663,157 @@ impl TcpReassembler {
             total_duplicate_acks: self.total_duplicate_acks,
             total_out_of_order: self.total_out_of_order,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::TcpFlags;
+    use std::net::Ipv4Addr;
+
+    fn tcp_hdr(seq: u32, ack_num: u32, syn: bool, ack: bool) -> TcpMeta {
+        TcpMeta {
+            src_port: 0,
+            dst_port: 0,
+            seq,
+            ack_num,
+            data_offset: 5,
+            window: 65535,
+            flags: TcpFlags {
+                syn,
+                ack,
+                ..TcpFlags::default()
+            },
+        }
+    }
+
+    #[test]
+    fn outbound_only_rtt_ignores_inbound_kernel_ack_on_syn_and_midstream_flows() {
+        let client_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 29, 123));
+        let server_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let c2s = FlowKey {
+            src_ip: client_ip,
+            src_port: 41000,
+            dst_ip: server_ip,
+            dst_port: 443,
+        };
+        let s2c = c2s.reverse();
+
+        // 1. Flow with SYN handshake
+        let mut r = TcpReassembler::new(ReassemblerConfig::default());
+        r.ingest(c2s, &tcp_hdr(1000, 0, true, false), &[], 100_000_000);
+        let h_synack = r.ingest(s2c, &tcp_hdr(5000, 1001, true, true), &[], 125_000_000);
+        assert_eq!(h_synack.handshake_rtt_ns, Some(25_000_000));
+        assert_eq!(r.flow_srtt_ns(&c2s), Some(25_000_000));
+        r.ingest(c2s, &tcp_hdr(1001, 5001, false, true), &[], 125_050_000);
+
+        // Inbound server data followed 50us later by local client kernel ACK MUST NOT skew RTT!
+        r.ingest(
+            s2c,
+            &tcp_hdr(5001, 1001, false, true),
+            b"server-payload-chunk",
+            200_000_000,
+        );
+        let h_kernel_ack = r.ingest(c2s, &tcp_hdr(1001, 5021, false, true), &[], 200_050_000);
+        assert_eq!(
+            h_kernel_ack.srtt_ns, None,
+            "local kernel ACK of inbound server data must NOT emit an RTT sample"
+        );
+        assert_eq!(
+            r.flow_srtt_ns(&c2s),
+            Some(25_000_000),
+            "flow SRTT must remain untouched at 25ms"
+        );
+
+        // Outbound client data -> 33ms later server ACK DOES update SRTT
+        r.ingest(
+            c2s,
+            &tcp_hdr(1001, 5021, false, true),
+            b"GET / HTTP/1.1\r\n\r\n",
+            300_000_000,
+        );
+        let h_srv_ack = r.ingest(s2c, &tcp_hdr(5021, 1019, false, true), &[], 333_000_000);
+        let expected_srtt = (7 * 25_000_000 + 33_000_000) / 8;
+        assert_eq!(h_srv_ack.srtt_ns, Some(expected_srtt));
+
+        // 2. Mid-stream capture (no SYN seen) using local_ips orientation
+        let mut mid = TcpReassembler::new(ReassemblerConfig::default());
+        mid.set_local_ips([client_ip]);
+        // Server burst arrives first -> kernel ACK 50us later -> no RTT sampled
+        mid.ingest(
+            s2c,
+            &tcp_hdr(9000, 2000, false, true),
+            b"midstream-srv-data",
+            10_000_000,
+        );
+        let mid_ack = mid.ingest(c2s, &tcp_hdr(2000, 9018, false, true), &[], 10_050_000);
+        assert_eq!(mid_ack.srtt_ns, None);
+        assert_eq!(mid_ack.handshake_rtt_ns, None);
+
+        // Outbound client request -> 20ms later server ACK DOES sample 20ms RTT
+        mid.ingest(c2s, &tcp_hdr(2000, 9018, false, true), b"ping", 100_000_000);
+        let mid_rtt = mid.ingest(s2c, &tcp_hdr(9018, 2004, false, true), &[], 120_000_000);
+        assert_eq!(mid_rtt.srtt_ns, Some(20_000_000));
+    }
+
+    #[test]
+    fn keep_alive_0b_and_1b_probes_and_peer_reply_ack_vs_true_dupack() {
+        let client_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 29, 123));
+        let server_ip = IpAddr::V4(Ipv4Addr::new(140, 82, 114, 25));
+        let c2s = FlowKey {
+            src_ip: client_ip,
+            src_port: 51111,
+            dst_ip: server_ip,
+            dst_port: 443,
+        };
+        let s2c = c2s.reverse();
+
+        let mut r = TcpReassembler::new(ReassemblerConfig::default());
+        // Initialize sequence numbers in both directions (c2s next=110, s2c next=505)
+        r.ingest(
+            c2s,
+            &tcp_hdr(100, 500, false, true),
+            b"0123456789",
+            1_000_000,
+        );
+        r.ingest(s2c, &tcp_hdr(500, 110, false, true), b"hello", 2_000_000);
+
+        // 0-byte keep-alive probe: seq = 110 - 1 = 109
+        let ka_0b = r.ingest(c2s, &tcp_hdr(109, 505, false, true), &[], 10_000_000);
+        assert!(ka_0b.keep_alive);
+        assert!(!ka_0b.duplicate_ack);
+        assert!(!ka_0b.retransmission);
+
+        // Peer reply pure ACK while one-shot pending_keep_alive_reply is armed -> Keep-Alive, NOT DupACK!
+        let ka_reply = r.ingest(s2c, &tcp_hdr(505, 110, false, true), &[], 10_020_000);
+        assert!(ka_reply.keep_alive);
+        assert!(!ka_reply.duplicate_ack);
+
+        // 1-byte keep-alive probe (Windows/macOS style): seq = 109, len = 1
+        let ka_1b = r.ingest(c2s, &tcp_hdr(109, 505, false, true), b"\x00", 20_000_000);
+        assert!(ka_1b.keep_alive);
+        assert!(!ka_1b.retransmission);
+        assert!(!ka_1b.duplicate_ack);
+
+        // Peer reply consumes the armed flag
+        let ka_reply2 = r.ingest(s2c, &tcp_hdr(505, 110, false, true), &[], 20_020_000);
+        assert!(ka_reply2.keep_alive);
+        assert!(!ka_reply2.duplicate_ack);
+
+        // Genuine DupACK immediately after (flag now consumed) -> MUST report duplicate_ack!
+        let true_dupack = r.ingest(s2c, &tcp_hdr(505, 110, false, true), &[], 30_000_000);
+        assert!(!true_dupack.keep_alive);
+        assert!(true_dupack.duplicate_ack);
+
+        // Armed pending_keep_alive_reply MUST clear on unrelated packet (e.g., peer sends payload),
+        // so a later dup-ACK is NOT swallowed
+        let ka_0b_again = r.ingest(c2s, &tcp_hdr(109, 505, false, true), &[], 40_000_000);
+        assert!(ka_0b_again.keep_alive);
+        let peer_data = r.ingest(s2c, &tcp_hdr(505, 110, false, true), b"DATA", 41_000_000);
+        assert!(!peer_data.keep_alive);
+        let later_dupack = r.ingest(s2c, &tcp_hdr(509, 110, false, true), &[], 42_000_000);
+        assert!(!later_dupack.keep_alive);
+        assert!(later_dupack.duplicate_ack);
     }
 }

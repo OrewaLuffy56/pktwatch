@@ -1194,7 +1194,10 @@ const INDEX_HTML: &str = r##"<!doctype html>
         tr.appendChild(cell(a.severity, col));
         tr.appendChild(cell(a.rule_id, col));
         tr.appendChild(cell(a.hit_count));
-        tr.appendChild(cell(a.src_ip + ' -> ' + a.dst_ip + ':' + a.dst_port));
+        const endpoint = ((a.dst_ip === '0.0.0.0' || a.dst_ip === '::') && !a.dst_port)
+          ? (a.src_ip + ' (L2 ARP/MAC)')
+          : (a.src_ip + ' -> ' + a.dst_ip + ':' + a.dst_port);
+        tr.appendChild(cell(endpoint));
         tr.appendChild(cell(a.summary_line));
         tbody.appendChild(tr);
       });
