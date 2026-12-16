@@ -11,12 +11,13 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
+use serde::{Deserialize, Serialize};
 
 pub const PACKET_CHANNEL_CAPACITY: usize = 8192;
 pub const MERGE_REORDER_WINDOW_NS: i64 = 25_000_000;
 pub const MERGE_REORDER_MAX_PACKETS: usize = 512;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LinkType {
     Ethernet,
     LinuxSll,

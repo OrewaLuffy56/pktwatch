@@ -32,7 +32,14 @@ pub struct TcpHealthEvents {
     pub retransmission: bool,
     pub duplicate_ack: bool,
     pub out_of_order: bool,
+    pub zero_window: bool,
     pub handshake_rtt_ns: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TcpIngestOutcome {
+    pub health: TcpHealthEvents,
+    pub contiguous_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,7 +222,18 @@ impl TcpReassembler {
         payload: &[u8],
         ts_ns: i64,
     ) -> TcpHealthEvents {
+        self.ingest_with_bytes(key, tcp, payload, ts_ns).health
+    }
+
+    pub fn ingest_with_bytes(
+        &mut self,
+        key: FlowKey,
+        tcp: &TcpMeta,
+        payload: &[u8],
+        ts_ns: i64,
+    ) -> TcpIngestOutcome {
         let mut events = TcpHealthEvents::default();
+        let mut contiguous_bytes = Vec::new();
         let gen = self.alloc_gen();
 
         if !self.flows.contains_key(&key) {
@@ -225,7 +243,10 @@ impl TcpReassembler {
             if self.flows.len() < self.config.max_flows {
                 self.flows.insert(key, StreamState::new(ts_ns, gen));
             } else {
-                return events;
+                return TcpIngestOutcome {
+                    health: events,
+                    contiguous_bytes,
+                };
             }
         }
 
@@ -246,7 +267,10 @@ impl TcpReassembler {
         }
 
         let Some(state) = self.flows.get_mut(&key) else {
-            return events;
+            return TcpIngestOutcome {
+                health: events,
+                contiguous_bytes,
+            };
         };
         state.last_seen_ns = ts_ns;
         state.gen = gen;
@@ -254,6 +278,10 @@ impl TcpReassembler {
         if let Some(rtt) = measured_rtt_ns {
             state.handshake_rtt_ns = Some(rtt);
             events.handshake_rtt_ns = Some(rtt);
+        }
+
+        if tcp.window == 0 && tcp.flags.ack && !tcp.flags.syn && !tcp.flags.rst {
+            events.zero_window = true;
         }
 
         if tcp.flags.syn {
@@ -288,7 +316,10 @@ impl TcpReassembler {
         }
 
         if payload.is_empty() {
-            return events;
+            return TcpIngestOutcome {
+                health: events,
+                contiguous_bytes,
+            };
         }
 
         let next_seq = match state.next_seq {
@@ -304,8 +335,9 @@ impl TcpReassembler {
 
         if diff == 0 {
             Self::append_bounded(state, payload, self.config.max_stream_bytes);
+            contiguous_bytes.extend_from_slice(payload);
             state.next_seq = Some(next_seq.wrapping_add(seg_len_u32));
-            Self::drain_ooo(state, self.config.max_stream_bytes);
+            Self::drain_ooo(state, self.config.max_stream_bytes, &mut contiguous_bytes);
         } else if diff < 0 {
             let overlap = next_seq.wrapping_sub(tcp.seq) as usize;
             state.retransmissions = state.retransmissions.saturating_add(1);
@@ -315,9 +347,10 @@ impl TcpReassembler {
             if overlap < payload.len() {
                 if let Some(tail) = payload.get(overlap..) {
                     Self::append_bounded(state, tail, self.config.max_stream_bytes);
+                    contiguous_bytes.extend_from_slice(tail);
                     let tail_len = u32::try_from(tail.len()).unwrap_or(u32::MAX);
                     state.next_seq = Some(next_seq.wrapping_add(tail_len));
-                    Self::drain_ooo(state, self.config.max_stream_bytes);
+                    Self::drain_ooo(state, self.config.max_stream_bytes, &mut contiguous_bytes);
                 }
             }
         } else {
@@ -342,7 +375,10 @@ impl TcpReassembler {
             }
         }
 
-        events
+        TcpIngestOutcome {
+            health: events,
+            contiguous_bytes,
+        }
     }
 
     fn append_bounded(state: &mut StreamState, data: &[u8], max_stream_bytes: usize) {
@@ -356,7 +392,7 @@ impl TcpReassembler {
         }
     }
 
-    fn drain_ooo(state: &mut StreamState, max_stream_bytes: usize) {
+    fn drain_ooo(state: &mut StreamState, max_stream_bytes: usize, contiguous_bytes: &mut Vec<u8>) {
         while let Some(next_seq) = state.next_seq {
             let Some((&seg_seq, _)) = state.ooo_segments.first_key_value() else {
                 break;
@@ -371,6 +407,7 @@ impl TcpReassembler {
             state.ooo_bytes = state.ooo_bytes.saturating_sub(seg_data.len());
             if diff == 0 {
                 Self::append_bounded(state, &seg_data, max_stream_bytes);
+                contiguous_bytes.extend_from_slice(&seg_data);
                 let len_u32 = u32::try_from(seg_data.len()).unwrap_or(u32::MAX);
                 state.next_seq = Some(next_seq.wrapping_add(len_u32));
             } else {
@@ -378,6 +415,7 @@ impl TcpReassembler {
                 if overlap < seg_data.len() {
                     if let Some(tail) = seg_data.get(overlap..) {
                         Self::append_bounded(state, tail, max_stream_bytes);
+                        contiguous_bytes.extend_from_slice(tail);
                         let tail_len = u32::try_from(tail.len()).unwrap_or(u32::MAX);
                         state.next_seq = Some(next_seq.wrapping_add(tail_len));
                     }

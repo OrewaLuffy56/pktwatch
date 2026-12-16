@@ -2087,7 +2087,7 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
     for tab in Tab::ALL {
         app.active_tab = tab;
         let mut term = Terminal::new(TestBackend::new(160, 45)).expect("term");
-        term.draw(|f| render(f, &app))
+        term.draw(|f| render(f, &mut app))
             .expect("render live snapshot");
     }
 
@@ -2364,4 +2364,733 @@ fn phase1_cli_version_doctor_and_feature_gate() {
         let bare_stdout = String::from_utf8_lossy(&bare_out.stdout);
         assert!(bare_stdout.contains("--no-default-features"));
     }
+}
+
+#[test]
+fn phase2_field_spans_single_vs_multisegment_reassembly() {
+    use pktwatch::decode::analyzer::ProtocolAnalyzer;
+    use pktwatch::ui::build_packet_row;
+
+    let client_ip = Ipv4Addr::new(10, 42, 0, 10);
+    let server_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301, 0x1302],
+        extensions: vec![
+            TlsExtSpec::Sni("pqc.example.com".to_string()),
+            TlsExtSpec::Alpn(vec![b"h2".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 64)]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403, 0x0804]),
+        ],
+    });
+
+    // 1. Single-packet TLS ClientHello: every L2/L3/L4/L7 field span aligns byte-for-byte in wire frame
+    let single_raw = RawPacket {
+        index: 1,
+        timestamp_ns: 1_000_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: 0,
+        data: make_tcp_eth_frame(
+            client_ip,
+            server_ip,
+            TcpOpts {
+                src_port: 51001,
+                dst_port: 443,
+                seq: 1001,
+                ack: 2001,
+                flags: 0x18,
+                window: 65535,
+            },
+            &ch,
+        ),
+        interface: Some("eth0".to_string()),
+    };
+
+    let mut analyzer = ProtocolAnalyzer::default();
+    let dec = dissect_packet(&single_raw).expect("dissect single");
+    let analysis = analyzer.process_packet(dec);
+    let row = build_packet_row(&single_raw, &analysis, 1_000_000_000);
+
+    let ip_layer = row
+        .layers
+        .iter()
+        .find(|l| l.title.starts_with("Internet Protocol v4"))
+        .expect("IPv4 layer");
+    let src_ip_span = ip_layer
+        .fields
+        .iter()
+        .find(|f| f.name == "Source IP")
+        .and_then(|f| f.span)
+        .expect("Source IP span");
+    assert_eq!(
+        &row.raw_bytes[src_ip_span.offset..src_ip_span.offset + src_ip_span.len],
+        &client_ip.octets()
+    );
+
+    let tcp_layer = row
+        .layers
+        .iter()
+        .find(|l| l.title.starts_with("TCP"))
+        .expect("TCP layer");
+    let dst_port_span = tcp_layer
+        .fields
+        .iter()
+        .find(|f| f.name == "Dst Port")
+        .and_then(|f| f.span)
+        .expect("Dst Port span");
+    assert_eq!(
+        &row.raw_bytes[dst_port_span.offset..dst_port_span.offset + dst_port_span.len],
+        &443u16.to_be_bytes()
+    );
+
+    let tls_layer = row
+        .layers
+        .iter()
+        .find(|l| l.title.starts_with("TLS Handshake"))
+        .expect("TLS layer");
+    let sni_field = tls_layer
+        .fields
+        .iter()
+        .find(|f| f.name == "SNI")
+        .expect("SNI field");
+    let sni_span = sni_field.span.expect("single-packet SNI span present");
+    let sni_bytes = &row.raw_bytes[sni_span.offset..sni_span.offset + sni_span.len];
+    assert!(
+        sni_bytes.ends_with(b"pqc.example.com"),
+        "expected SNI extension TLV ending in pqc.example.com, got {sni_bytes:?}"
+    );
+
+    // 2. Multi-segment split ClientHello: span on completing packet MUST be None with [reassembled stream]
+    let split = ch.len() / 2;
+    let seg1_raw = RawPacket {
+        index: 1,
+        timestamp_ns: 2_000_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: 0,
+        data: make_tcp_eth_frame(
+            client_ip,
+            server_ip,
+            TcpOpts {
+                src_port: 51002,
+                dst_port: 443,
+                seq: 1001,
+                ack: 2001,
+                flags: 0x10,
+                window: 65535,
+            },
+            &ch[..split],
+        ),
+        interface: None,
+    };
+    let seg2_raw = RawPacket {
+        index: 2,
+        timestamp_ns: 2_010_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: 0,
+        data: make_tcp_eth_frame(
+            client_ip,
+            server_ip,
+            TcpOpts {
+                src_port: 51002,
+                dst_port: 443,
+                seq: 1001 + split as u32,
+                ack: 2001,
+                flags: 0x18,
+                window: 65535,
+            },
+            &ch[split..],
+        ),
+        interface: None,
+    };
+
+    let mut analyzer2 = ProtocolAnalyzer::default();
+    let a1 = analyzer2.process_packet(dissect_packet(&seg1_raw).expect("d1"));
+    assert!(a1.app_events.is_empty());
+    let a2 = analyzer2.process_packet(dissect_packet(&seg2_raw).expect("d2"));
+    assert!(!a2.app_events.is_empty());
+    let multi_row = build_packet_row(&seg2_raw, &a2, 2_000_000_000);
+    let multi_tls = multi_row
+        .layers
+        .iter()
+        .find(|l| l.title.starts_with("TLS Handshake"))
+        .expect("multi TLS layer");
+    let multi_sni = multi_tls
+        .fields
+        .iter()
+        .find(|f| f.name == "SNI")
+        .expect("multi SNI field");
+    assert!(
+        multi_sni.span.is_none(),
+        "multi-segment TLS field must never mis-highlight a single segment offset"
+    );
+    assert!(
+        multi_sni.value.contains("[reassembled stream]"),
+        "expected [reassembled stream] tag, got {}",
+        multi_sni.value
+    );
+}
+
+#[test]
+fn phase2_follow_stream_ooo_consume_swimlane_zero_window_and_dot_svg() {
+    use pktwatch::incident::StreamDirection;
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = TempDir::new().expect("tempdir");
+    let client_ip = Ipv4Addr::new(10, 77, 0, 5);
+    let server_ip = Ipv4Addr::new(198, 51, 100, 77);
+    let c_port = 52123;
+    let s_port = 443;
+
+    // Craft SNI containing DOT metacharacters to verify strict DOT escaping through full pipeline
+    let ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("api\"<inj>{a|b}.example.com".to_string()),
+            TlsExtSpec::Alpn(vec![b"h2".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 64)]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403]),
+        ],
+    });
+    let sh = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x77; 32],
+        0x1301,
+        Some(0x0304),
+        Some((0x001D, Some(32))), // classical downgrade -> triggers PQC_DOWNGRADE alert storyboard!
+    );
+
+    let split = ch.len() / 2;
+    let frames: Vec<(i64, Vec<u8>)> = vec![
+        (
+            1_000_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1000,
+                    ack: 0,
+                    flags: 0x02, // SYN
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        (
+            1_004_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2000,
+                    ack: 1001,
+                    flags: 0x12, // SYN-ACK
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        (
+            1_008_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1001,
+                    ack: 2001,
+                    flags: 0x10, // ACK
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        // Deliver ClientHello seg2 BEFORE seg1 (out-of-order!) AND note TLS consume() runs!
+        (
+            1_012_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1001 + split as u32,
+                    ack: 2001,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                &ch[split..],
+            ),
+        ),
+        (
+            1_016_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1001,
+                    ack: 2001,
+                    flags: 0x10,
+                    window: 65535,
+                },
+                &ch[..split],
+            ),
+        ),
+        // Zero-window stall from server before ServerHello
+        (
+            1_020_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2001,
+                    ack: 1001 + ch.len() as u32,
+                    flags: 0x10,
+                    window: 0, // ZeroWindow!
+                },
+                &[],
+            ),
+        ),
+        (
+            1_025_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2001,
+                    ack: 1001 + ch.len() as u32,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                &sh,
+            ),
+        ),
+    ];
+
+    let pcap_path = dir.path().join("ooo_tls_trace.pcap");
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+    let source = OfflinePcapSource::from_path(&pcap_path).expect("open");
+
+    let (ui_tx, ui_rx) = bounded(32);
+    let stop = Arc::new(AtomicBool::new(false));
+    let report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: true,
+            ..FullAnalysisOptions::default()
+        },
+        stop,
+        Some(ui_tx),
+    )
+    .expect("pipeline");
+
+    let mut last_snap: Option<UiSnapshot> = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        last_snap = Some(s);
+    }
+    let snap = last_snap.expect("snapshot");
+
+    let flow = snap
+        .flows
+        .iter()
+        .find(|f| f.server_port == s_port && f.client_port == c_port)
+        .expect("tracked TLS flow");
+    assert!(
+        flow.zero_window_stalls >= 1,
+        "expected zero-window stall counter >= 1, got {}",
+        flow.zero_window_stalls
+    );
+    assert!(
+        flow.out_of_order >= 1,
+        "expected out_of_order counter >= 1, got {}",
+        flow.out_of_order
+    );
+
+    let trace = snap
+        .flow_traces
+        .iter()
+        .find(|t| t.key.client_port == c_port && t.key.server_port == s_port)
+        .expect("flow trace present in snapshot");
+
+    // In-order reassembled bidirectional bytes MUST survive TcpReassembler::consume()!
+    let mut c2s_bytes = Vec::new();
+    let mut s2c_bytes = Vec::new();
+    for chunk in &trace.transcript.chunks {
+        match chunk.direction {
+            StreamDirection::ClientToServer => c2s_bytes.extend_from_slice(&chunk.data),
+            StreamDirection::ServerToClient => s2c_bytes.extend_from_slice(&chunk.data),
+        }
+    }
+    assert_eq!(
+        c2s_bytes, ch,
+        "C2S transcript must be in exact seq order despite OOO delivery and TLS consume()"
+    );
+    assert_eq!(
+        s2c_bytes, sh,
+        "S2C transcript must match ServerHello record despite TLS consume()"
+    );
+
+    // Swimlane events ordered by timestamp with handshake + TLS + ZeroWindow milestones
+    assert!(!trace.swimlane.is_empty());
+    for win in trace.swimlane.windows(2) {
+        assert!(win[0].timestamp_ns <= win[1].timestamp_ns);
+    }
+    let swim_labels: Vec<&str> = trace.swimlane.iter().map(|e| e.label.as_str()).collect();
+    assert!(
+        swim_labels.iter().any(|l| l.contains("SYN|ACK")),
+        "expected SYN|ACK swimlane label, got {swim_labels:?}"
+    );
+    assert!(
+        swim_labels.iter().any(|l| l.contains("ZERO-WIN")),
+        "expected ZERO-WIN swimlane label, got {swim_labels:?}"
+    );
+
+    // Validate both Flow DOT and Storyboard DOT (and compile with /usr/bin/dot if installed)
+    let flow_dot = flow.to_dot();
+    assert!(flow_dot.starts_with("digraph pktwatch_flow {"));
+    assert!(flow_dot.contains("zwin=1"));
+    assert!(flow_dot.contains("\\\"\\<inj\\>\\{a\\|b\\}"));
+
+    let alert_sb = report
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "PQC_DOWNGRADE")
+        .expect("PQC_DOWNGRADE alert storyboard");
+    let alert_dot = alert_sb.to_dot();
+    assert!(alert_dot.starts_with("digraph pktwatch_incident {"));
+
+    if Path::new("/usr/bin/dot").exists() {
+        for dot_src in [&flow_dot, &alert_dot] {
+            let mut child = Command::new("/usr/bin/dot")
+                .arg("-Tsvg")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn dot");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(dot_src.as_bytes())
+                .expect("write dot");
+            let out = child.wait_with_output().expect("wait dot");
+            assert!(
+                out.status.success(),
+                "dot -Tsvg failed on generated DOT: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("<svg"));
+        }
+    }
+}
+
+#[test]
+fn phase2_ui_inspector_quick_filter_export_and_localhost_web_sse() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use pcap_file::pcap::PcapReader;
+    use pktwatch::ui::web::{WebServerHandle, MAX_WEB_CLIENTS};
+    use pktwatch::ui::{InspectorTab, UiMode};
+    use std::io::{BufRead, BufReader, Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+
+    let dir = TempDir::new().expect("tempdir");
+    let client_ip = Ipv4Addr::new(10, 88, 0, 12);
+    let server_ip = Ipv4Addr::new(93, 184, 216, 44);
+
+    let frame_bytes = make_tcp_eth_frame(
+        client_ip,
+        server_ip,
+        TcpOpts {
+            src_port: 54000,
+            dst_port: 80,
+            seq: 1,
+            ack: 1,
+            flags: 0x18,
+            window: 65535,
+        },
+        b"GET /hello HTTP/1.1\r\nHost: example.org\r\n\r\n",
+    );
+    let raw_pkt = RawPacket {
+        index: 1,
+        timestamp_ns: 5_000_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: frame_bytes.len() as u32,
+        data: frame_bytes,
+        interface: Some("eth0".to_string()),
+    };
+
+    // Gate packet source so we can also test headless `--web` live endpoint mid-pipeline!
+    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<()>(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+    struct GatedSource {
+        pkts: std::collections::VecDeque<RawPacket>,
+        ready_tx: Option<crossbeam_channel::Sender<()>>,
+        release_rx: crossbeam_channel::Receiver<()>,
+    }
+    impl PacketSource for GatedSource {
+        fn link_type(&self) -> LinkType {
+            LinkType::Ethernet
+        }
+        fn next_packet(&mut self) -> Result<Option<RawPacket>, pktwatch::capture::CaptureError> {
+            if let Some(p) = self.pkts.pop_front() {
+                return Ok(Some(p));
+            }
+            if let Some(tx) = self.ready_tx.take() {
+                let _ = tx.send(());
+                let _ = self.release_rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(None)
+        }
+    }
+
+    // Reserve ephemeral port cleanly
+    let web_port = {
+        let sock = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        sock.local_addr().expect("local_addr").port()
+    };
+
+    let ev_dir = dir.path().join("ev");
+    let pkt_clone = raw_pkt.clone();
+    let stop_headless = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_headless);
+    let pipe_thread = std::thread::spawn(move || {
+        let mut pkts = std::collections::VecDeque::new();
+        pkts.push_back(pkt_clone);
+        let src = GatedSource {
+            pkts,
+            ready_tx: Some(ready_tx),
+            release_rx,
+        };
+        run_full_source_pipeline_with_ui(
+            Box::new(src),
+            FullAnalysisOptions {
+                evidence_dir: ev_dir,
+                sqlite_path: None,
+                is_live: true,
+                enable_evidence_slicer: false,
+                web_enabled: true,
+                web_port,
+                ..FullAnalysisOptions::default()
+            },
+            stop_bg,
+            None, // Headless: ui_tx MUST NOT be required for --web snapshots!
+        )
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("headless source drained initial packet");
+
+    // Poll localhost /api/snapshot.json briefly until initial packet snapshot is published
+    let mut headless_json = String::new();
+    for _ in 0..30 {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", web_port)) {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let _ = stream.write_all(
+                b"GET /api/snapshot.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            );
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            if resp.contains("\"captured_packets\":1") {
+                headless_json = resp;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = release_tx.send(());
+    pipe_thread
+        .join()
+        .expect("join pipeline")
+        .expect("headless pipeline ok");
+    assert!(
+        headless_json.contains("\"captured_packets\":1"),
+        "headless --web must publish live snapshot JSON even with ui_tx = None, got: {headless_json}"
+    );
+
+    // Test WebServerHandle HTML, SSE streaming, live update, and MAX_WEB_CLIENTS=16 cap
+    let web_stop = Arc::new(AtomicBool::new(false));
+    let mut ring = RingBuffer::new(64, 1024 * 1024);
+    ring.push(raw_pkt.clone());
+    let shared_ring = Arc::new(Mutex::new(ring));
+
+    // Build UiSnapshot for AppState & WebServerHandle tests
+    let (ui_tx, ui_rx) = bounded(8);
+    let _ = run_full_source_pipeline_with_ui(
+        Box::new(VecPacketSource {
+            link_type: LinkType::Ethernet,
+            packets: vec![raw_pkt.clone()].into(),
+        }),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev2"),
+            sqlite_path: None,
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("snapshot run");
+    let mut final_snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        final_snap = Some(s);
+    }
+    let snap = final_snap.expect("snap");
+    let initial_json = serde_json::to_string(&snap).expect("json");
+    let mut web = WebServerHandle::start(0, initial_json, Arc::clone(&web_stop)).expect("web");
+
+    // GET /
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect /");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut html = String::new();
+        s.read_to_string(&mut html).unwrap();
+        assert!(html.starts_with("HTTP/1.1 200 OK"));
+        assert!(html.contains("PKTWATCH"));
+        assert!(html.contains("textContent"));
+    }
+
+    // GET /events SSE stream + live publish_json
+    {
+        let sse = TcpStream::connect(web.addr).expect("connect /events");
+        sse.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let mut sse_w = sse.try_clone().unwrap();
+        sse_w
+            .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(sse);
+        let mut header = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            header.push_str(&line);
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        assert!(header.contains("text/event-stream"));
+        let mut first_event = String::new();
+        reader.read_line(&mut first_event).unwrap();
+        assert!(first_event.starts_with("data: "));
+
+        // Skip empty SSE separator line and publish updated JSON
+        let mut blank = String::new();
+        reader.read_line(&mut blank).unwrap();
+        web.publish_json("{\"captured_packets\":999}".to_string());
+        let mut second_event = String::new();
+        reader.read_line(&mut second_event).unwrap();
+        assert!(second_event.contains("\"captured_packets\":999"));
+    }
+
+    // Open MAX_WEB_CLIENTS=16 SSE connections and verify 17th gets 503
+    {
+        let mut held = Vec::with_capacity(MAX_WEB_CLIENTS);
+        for _ in 0..MAX_WEB_CLIENTS {
+            let mut s = TcpStream::connect(web.addr).expect("connect sse holder");
+            s.set_read_timeout(Some(Duration::from_millis(500))).ok();
+            s.write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+            held.push(s);
+        }
+        let mut s17 = TcpStream::connect(web.addr).expect("connect 17th");
+        s17.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s17.write_all(
+            b"GET /api/snapshot.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp17 = String::new();
+        s17.read_to_string(&mut resp17).unwrap();
+        assert!(
+            resp17.starts_with("HTTP/1.1 503"),
+            "17th concurrent client must be rejected with 503, got: {resp17}"
+        );
+    }
+    web.stop();
+
+    // Test AppState: F quick filter, invalid filter preservation, Inspector 1..5, DOT save, X export
+    let export_dir = dir.path().join("ui_exports");
+    let mut app = AppState::new(snap, None).with_runtime_context(
+        export_dir.clone(),
+        false,
+        Some(shared_ring),
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE));
+    assert!(app.active_filter.is_some());
+    let prev_expr = app.active_filter_expr.clone().expect("quick filter expr");
+
+    // Enter invalid filter -> error shown, previous valid filter preserved!
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for ch in "broken===".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.filter_error.is_some());
+    assert_eq!(app.active_filter_expr.as_deref(), Some(prev_expr.as_str()));
+    // Cancel edit
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.filter_editing);
+
+    // Open Inspector and render all 5 tabs
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Tree));
+    for sub_key in ['1', '2', '3', '4', '5'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(sub_key), KeyModifiers::NONE));
+        let mut term = Terminal::new(TestBackend::new(120, 35)).expect("term");
+        term.draw(|f| render(f, &mut app)).expect("render subtab");
+    }
+
+    // Export flow slice via 'x' and confirm valid .pcap file lands inside export_dir
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    let mut exported_msg = None;
+    for _ in 0..40 {
+        app.poll_async_status();
+        if let Some(msg) = &app.status_message {
+            if msg.starts_with("Exported ") {
+                exported_msg = Some(msg.clone());
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        exported_msg.is_some(),
+        "expected async export completion status, got {:?}",
+        app.status_message
+    );
+    let pcap_files: Vec<_> = std::fs::read_dir(&export_dir)
+        .expect("export_dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pcap"))
+        .collect();
+    assert_eq!(pcap_files.len(), 1);
+    let mut reader =
+        PcapReader::new(std::fs::File::open(pcap_files[0].path()).unwrap()).expect("pcap reader");
+    assert!(reader.next_packet().transpose().unwrap().is_some());
 }

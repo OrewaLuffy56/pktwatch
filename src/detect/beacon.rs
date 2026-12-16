@@ -1,13 +1,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{BeaconConfig, Severity};
 use crate::decode::tcp_reassembly::FlowKey;
 
 const BURST_MERGE_WINDOW_NS: i64 = 1_000_000_000; // 1.0s per-connection handshake+request grouping
 const MAX_FLOW_BURST_CACHE: usize = 10_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BeaconTuple {
     pub src_ip: IpAddr,
     pub dst_ip: IpAddr,
@@ -34,7 +36,7 @@ struct ActiveBurst {
     event_id: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BeaconEvaluation {
     pub tuple: BeaconTuple,
     pub sample_count: usize,

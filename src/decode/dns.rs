@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::decode::DecodeError;
+use crate::decode::{ByteSpan, DecodeError};
 
 const MAX_DNS_POINTER_JUMPS: usize = 16;
 const MAX_DNS_NAME_LEN: usize = 255;
@@ -35,6 +35,7 @@ pub struct DnsQuestion {
     pub name: String,
     pub qtype: DnsRecordType,
     pub qclass: u16,
+    pub span: Option<ByteSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub struct DnsAnswer {
     pub rclass: u16,
     pub ttl: u32,
     pub rdata: DnsRdata,
+    pub span: Option<ByteSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +212,7 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
     let mut questions = Vec::with_capacity(max_questions);
 
     for _ in 0..qdcount {
+        let q_start = offset;
         let (name, next_off) = parse_dns_name(data, offset)?;
         let qtype_raw = read_u16(data, next_off)?;
         let qclass = read_u16(data, next_off.saturating_add(2))?;
@@ -218,6 +221,7 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
             name,
             qtype: DnsRecordType::from_u16(qtype_raw),
             qclass,
+            span: Some(ByteSpan::new(q_start, offset.saturating_sub(q_start))),
         });
     }
 
@@ -228,6 +232,7 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
         if offset >= data.len() {
             break;
         }
+        let a_start = offset;
         let (name, next_off) = parse_dns_name(data, offset)?;
         let rtype_raw = read_u16(data, next_off)?;
         let rclass = read_u16(data, next_off.saturating_add(2))?;
@@ -302,6 +307,7 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
             rclass,
             ttl,
             rdata,
+            span: Some(ByteSpan::new(a_start, rdata_end.saturating_sub(a_start))),
         });
     }
 

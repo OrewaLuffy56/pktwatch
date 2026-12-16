@@ -227,7 +227,7 @@ pub enum FilterExpr {
     Ja4(String),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PacketFilterTarget {
     pub src_ip: Option<IpAddr>,
     pub dst_ip: Option<IpAddr>,

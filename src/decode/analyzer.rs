@@ -32,6 +32,7 @@ pub enum AppEvent {
 pub struct PacketAnalysis {
     pub decoded: DecodedPacket,
     pub tcp_health: TcpHealthEvents,
+    pub reassembled_bytes: Vec<u8>,
     pub app_events: Vec<AppEvent>,
 }
 
@@ -56,6 +57,7 @@ impl ProtocolAnalyzer {
 
     pub fn process_packet(&mut self, decoded: DecodedPacket) -> PacketAnalysis {
         let mut tcp_health = TcpHealthEvents::default();
+        let mut reassembled_bytes = Vec::new();
         let mut app_events = Vec::new();
 
         if let (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(transport)) =
@@ -76,9 +78,14 @@ impl ProtocolAnalyzer {
                         dst_ip: *dst_ip,
                         dst_port: tcp.dst_port,
                     };
-                    tcp_health =
-                        self.reassembler
-                            .ingest(flow, tcp, &decoded.payload, decoded.timestamp_ns);
+                    let outcome = self.reassembler.ingest_with_bytes(
+                        flow,
+                        tcp,
+                        &decoded.payload,
+                        decoded.timestamp_ns,
+                    );
+                    tcp_health = outcome.health;
+                    reassembled_bytes = outcome.contiguous_bytes;
 
                     if !decoded.payload.is_empty() && (tcp.dst_port == 21 || tcp.src_port == 21) {
                         if let Some(cmd) = detect_ftp_cleartext_command(&decoded.payload) {
@@ -95,6 +102,7 @@ impl ProtocolAnalyzer {
         PacketAnalysis {
             decoded,
             tcp_health,
+            reassembled_bytes,
             app_events,
         }
     }

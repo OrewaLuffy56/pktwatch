@@ -9,6 +9,7 @@ pub mod tls;
 use std::net::{IpAddr, Ipv4Addr};
 
 use etherparse::{EtherType, NetSlice, SlicedPacket, TransportSlice};
+use serde::{Deserialize, Serialize};
 
 use crate::capture::{LinkType, RawPacket};
 
@@ -17,6 +18,44 @@ const ETHERTYPE_ARP: u16 = 0x0806;
 const ETHERTYPE_IPV6: u16 = 0x86DD;
 const ETHERTYPE_VLAN_8021Q: u16 = 0x8100;
 const ETHERTYPE_VLAN_8021AD: u16 = 0x88A8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ByteSpan {
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl ByteSpan {
+    pub const fn new(offset: usize, len: usize) -> Self {
+        Self { offset, len }
+    }
+
+    pub fn end(self) -> usize {
+        self.offset.saturating_add(self.len)
+    }
+
+    pub fn clamped(offset: usize, len: usize, max_len: usize) -> Option<Self> {
+        if offset >= max_len || len == 0 {
+            return None;
+        }
+        let clamped_len = len.min(max_len.saturating_sub(offset));
+        (clamped_len > 0).then_some(Self {
+            offset,
+            len: clamped_len,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayerOffsets {
+    pub l2_len: usize,
+    pub l3_offset: usize,
+    pub l3_len: usize,
+    pub l4_offset: usize,
+    pub l4_len: usize,
+    pub payload_offset: usize,
+    pub payload_len: usize,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -32,7 +71,7 @@ pub enum DecodeError {
     MalformedHeader(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum L4Proto {
     Tcp,
     Udp,
@@ -140,6 +179,8 @@ pub struct DecodedPacket {
     pub network: Option<NetworkInfo>,
     pub transport: Option<TransportInfo>,
     pub payload: Vec<u8>,
+    pub layer_offsets: LayerOffsets,
+    pub interface: Option<String>,
 }
 
 impl DecodedPacket {
@@ -180,6 +221,18 @@ impl DecodedPacket {
             ) => format!("{} -> {} {:?}", src_ip, dst_ip, proto),
             _ => format!("{} len={}", self.link_type, self.raw_len),
         }
+    }
+}
+
+fn subslice_offset(base: &[u8], sub: &[u8]) -> Option<usize> {
+    let base_start = base.as_ptr() as usize;
+    let base_end = base_start.checked_add(base.len())?;
+    let sub_start = sub.as_ptr() as usize;
+    let sub_end = sub_start.checked_add(sub.len())?;
+    if sub_start >= base_start && sub_end <= base_end {
+        Some(sub_start - base_start)
+    } else {
+        None
     }
 }
 
@@ -304,6 +357,7 @@ fn parse_arp(data: &[u8]) -> Result<ArpInfo, DecodeError> {
 }
 
 fn populate_from_sliced(
+    raw_frame: &[u8],
     sliced: SlicedPacket<'_>,
     decoded: &mut DecodedPacket,
 ) -> Result<(), DecodeError> {
@@ -311,6 +365,10 @@ fn populate_from_sliced(
         match net {
             NetSlice::Ipv4(ipv4) => {
                 let hdr = ipv4.header();
+                if let Some(off) = subslice_offset(raw_frame, hdr.slice()) {
+                    decoded.layer_offsets.l3_offset = off;
+                    decoded.layer_offsets.l3_len = hdr.slice().len();
+                }
                 let src_ip = IpAddr::V4(Ipv4Addr::from(hdr.source()));
                 let dst_ip = IpAddr::V4(Ipv4Addr::from(hdr.destination()));
                 let proto = L4Proto::from_ip_number(hdr.protocol().0);
@@ -324,6 +382,12 @@ fn populate_from_sliced(
             }
             NetSlice::Ipv6(ipv6) => {
                 let hdr = ipv6.header();
+                if let Some(off) = subslice_offset(raw_frame, hdr.slice()) {
+                    decoded.layer_offsets.l3_offset = off;
+                    // Include IPv6 fixed header + any extension headers up to L4
+                    let ext_total = ipv6.extensions().slice().len();
+                    decoded.layer_offsets.l3_len = hdr.slice().len().saturating_add(ext_total);
+                }
                 let src_ip = IpAddr::V6(hdr.source_addr());
                 let dst_ip = IpAddr::V6(hdr.destination_addr());
                 let proto = L4Proto::from_ip_number(hdr.next_header().0);
@@ -341,6 +405,26 @@ fn populate_from_sliced(
     if let Some(transport) = sliced.transport {
         match transport {
             TransportSlice::Tcp(tcp) => {
+                let tcp_slice = tcp.slice();
+                let payload_slice = tcp.payload();
+                if let Some(l4_off) = subslice_offset(raw_frame, tcp_slice) {
+                    decoded.layer_offsets.l4_offset = l4_off;
+                    let hdr_len = usize::from(tcp.data_offset())
+                        .saturating_mul(4)
+                        .max(20)
+                        .min(tcp_slice.len());
+                    decoded.layer_offsets.l4_len = hdr_len;
+                }
+                if let Some(p_off) = subslice_offset(raw_frame, payload_slice) {
+                    decoded.layer_offsets.payload_offset = p_off;
+                    decoded.layer_offsets.payload_len = payload_slice.len();
+                } else {
+                    decoded.layer_offsets.payload_offset = decoded
+                        .layer_offsets
+                        .l4_offset
+                        .saturating_add(decoded.layer_offsets.l4_len);
+                    decoded.layer_offsets.payload_len = payload_slice.len();
+                }
                 let flags = TcpFlags {
                     fin: tcp.fin(),
                     syn: tcp.syn(),
@@ -360,25 +444,70 @@ fn populate_from_sliced(
                     window: tcp.window_size(),
                     flags,
                 }));
-                decoded.payload = tcp.payload().to_vec();
+                decoded.payload = payload_slice.to_vec();
             }
             TransportSlice::Udp(udp) => {
+                let udp_slice = udp.slice();
+                let payload_slice = udp.payload();
+                if let Some(l4_off) = subslice_offset(raw_frame, udp_slice) {
+                    decoded.layer_offsets.l4_offset = l4_off;
+                    decoded.layer_offsets.l4_len = 8usize.min(udp_slice.len());
+                }
+                if let Some(p_off) = subslice_offset(raw_frame, payload_slice) {
+                    decoded.layer_offsets.payload_offset = p_off;
+                    decoded.layer_offsets.payload_len = payload_slice.len();
+                } else {
+                    decoded.layer_offsets.payload_offset = decoded
+                        .layer_offsets
+                        .l4_offset
+                        .saturating_add(decoded.layer_offsets.l4_len);
+                    decoded.layer_offsets.payload_len = payload_slice.len();
+                }
                 decoded.transport = Some(TransportInfo::Udp(UdpMeta {
                     src_port: udp.source_port(),
                     dst_port: udp.destination_port(),
                     length: udp.length(),
                 }));
-                decoded.payload = udp.payload().to_vec();
+                decoded.payload = payload_slice.to_vec();
             }
             TransportSlice::Icmpv4(icmp) => {
+                let icmp_slice = icmp.slice();
+                let payload_slice = icmp.payload();
+                if let Some(l4_off) = subslice_offset(raw_frame, icmp_slice) {
+                    decoded.layer_offsets.l4_offset = l4_off;
+                    decoded.layer_offsets.l4_len =
+                        icmp_slice.len().saturating_sub(payload_slice.len());
+                }
+                if let Some(p_off) = subslice_offset(raw_frame, payload_slice) {
+                    decoded.layer_offsets.payload_offset = p_off;
+                    decoded.layer_offsets.payload_len = payload_slice.len();
+                }
                 decoded.transport = Some(TransportInfo::Icmp);
-                decoded.payload = icmp.payload().to_vec();
+                decoded.payload = payload_slice.to_vec();
             }
             TransportSlice::Icmpv6(icmp) => {
+                let icmp_slice = icmp.slice();
+                let payload_slice = icmp.payload();
+                if let Some(l4_off) = subslice_offset(raw_frame, icmp_slice) {
+                    decoded.layer_offsets.l4_offset = l4_off;
+                    decoded.layer_offsets.l4_len =
+                        icmp_slice.len().saturating_sub(payload_slice.len());
+                }
+                if let Some(p_off) = subslice_offset(raw_frame, payload_slice) {
+                    decoded.layer_offsets.payload_offset = p_off;
+                    decoded.layer_offsets.payload_len = payload_slice.len();
+                }
                 decoded.transport = Some(TransportInfo::Icmp);
-                decoded.payload = icmp.payload().to_vec();
+                decoded.payload = payload_slice.to_vec();
             }
         }
+    } else {
+        let l3_end = decoded
+            .layer_offsets
+            .l3_offset
+            .saturating_add(decoded.layer_offsets.l3_len);
+        decoded.layer_offsets.l4_offset = l3_end;
+        decoded.layer_offsets.payload_offset = l3_end;
     }
 
     Ok(())
@@ -396,6 +525,8 @@ pub fn dissect_packet(raw: &RawPacket) -> Result<DecodedPacket, DecodeError> {
         network: None,
         transport: None,
         payload: Vec::new(),
+        layer_offsets: LayerOffsets::default(),
+        interface: raw.interface.clone(),
     };
 
     let data = raw.data.as_slice();
@@ -419,7 +550,10 @@ pub fn dissect_packet(raw: &RawPacket) -> Result<DecodedPacket, DecodeError> {
             })?;
             let (ether_type, l3_payload) =
                 strip_vlans(initial_ether_type, after_eth, &mut decoded.vlan_ids)?;
-            dissect_ether_payload(ether_type, l3_payload, &mut decoded)?;
+            let l2_len = data.len().saturating_sub(l3_payload.len());
+            decoded.layer_offsets.l2_len = l2_len;
+            decoded.layer_offsets.l3_offset = l2_len;
+            dissect_ether_payload(data, ether_type, l3_payload, &mut decoded)?;
         }
         LinkType::LinuxSll => {
             if data.len() < 16 {
@@ -441,7 +575,10 @@ pub fn dissect_packet(raw: &RawPacket) -> Result<DecodedPacket, DecodeError> {
             })?;
             let (ether_type, l3_payload) =
                 strip_vlans(initial_ether_type, after_sll, &mut decoded.vlan_ids)?;
-            dissect_ether_payload(ether_type, l3_payload, &mut decoded)?;
+            let l2_len = data.len().saturating_sub(l3_payload.len());
+            decoded.layer_offsets.l2_len = l2_len;
+            decoded.layer_offsets.l3_offset = l2_len;
+            dissect_ether_payload(data, ether_type, l3_payload, &mut decoded)?;
         }
         LinkType::LinuxSll2 => {
             if data.len() < 20 {
@@ -467,12 +604,15 @@ pub fn dissect_packet(raw: &RawPacket) -> Result<DecodedPacket, DecodeError> {
             })?;
             let (ether_type, l3_payload) =
                 strip_vlans(initial_ether_type, after_sll2, &mut decoded.vlan_ids)?;
-            dissect_ether_payload(ether_type, l3_payload, &mut decoded)?;
+            let l2_len = data.len().saturating_sub(l3_payload.len());
+            decoded.layer_offsets.l2_len = l2_len;
+            decoded.layer_offsets.l3_offset = l2_len;
+            dissect_ether_payload(data, ether_type, l3_payload, &mut decoded)?;
         }
         LinkType::RawIp => {
             let sliced = SlicedPacket::from_ip(data)
                 .map_err(|e| DecodeError::MalformedHeader(format!("{e:?}")))?;
-            populate_from_sliced(sliced, &mut decoded)?;
+            populate_from_sliced(data, sliced, &mut decoded)?;
         }
         other @ LinkType::Other(_) => {
             return Err(DecodeError::UnsupportedLinkType(other));
@@ -483,21 +623,31 @@ pub fn dissect_packet(raw: &RawPacket) -> Result<DecodedPacket, DecodeError> {
 }
 
 fn dissect_ether_payload(
+    raw_frame: &[u8],
     ether_type: u16,
     l3_payload: &[u8],
     decoded: &mut DecodedPacket,
 ) -> Result<(), DecodeError> {
     if ether_type == ETHERTYPE_ARP {
         let arp = parse_arp(l3_payload)?;
+        decoded.layer_offsets.l3_len = 28usize.min(l3_payload.len());
+        let l3_end = decoded
+            .layer_offsets
+            .l3_offset
+            .saturating_add(decoded.layer_offsets.l3_len);
+        decoded.layer_offsets.l4_offset = l3_end;
+        decoded.layer_offsets.payload_offset = l3_end;
         decoded.network = Some(NetworkInfo::Arp(arp));
         return Ok(());
     }
     if ether_type == ETHERTYPE_IPV4 || ether_type == ETHERTYPE_IPV6 {
         let sliced = SlicedPacket::from_ether_type(EtherType(ether_type), l3_payload)
             .map_err(|e| DecodeError::MalformedHeader(format!("{e:?}")))?;
-        populate_from_sliced(sliced, decoded)?;
+        populate_from_sliced(raw_frame, sliced, decoded)?;
         return Ok(());
     }
+    decoded.layer_offsets.payload_offset = decoded.layer_offsets.l2_len;
+    decoded.layer_offsets.payload_len = l3_payload.len();
     decoded.payload = l3_payload.to_vec();
     Ok(())
 }

@@ -70,6 +70,10 @@ impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
         self.entries.get(key).map(|(v, _)| v)
     }
 
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.entries.get_mut(key).map(|(v, _)| v)
+    }
+
     pub fn contains_key(&self, key: &K) -> bool {
         self.entries.contains_key(key)
     }

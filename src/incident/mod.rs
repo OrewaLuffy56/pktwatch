@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::attribution::{L4Proto as AttrL4Proto, ProcessAttributor, ProcessInfo};
 use crate::decode::analyzer::{AppEvent, PacketAnalysis};
 use crate::decode::dns::DnsRdata;
+use crate::decode::http::HttpKind;
 use crate::decode::pqc::{PqcAuditStatus, TlsFlowAudit};
 use crate::decode::tcp_reassembly::FlowKey;
 use crate::decode::{L4Proto, NetworkInfo, TransportInfo};
@@ -17,6 +18,10 @@ use crate::detect::ActiveAlert;
 use crate::incident::storyboard::IncidentStoryboard;
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
+pub const MAX_TRANSCRIPT_SESSIONS: usize = 2_000;
+pub const MAX_TRANSCRIPT_BYTES_PER_SESSION: usize = 64 * 1024;
+pub const MAX_SWIMLANE_EVENTS_PER_SESSION: usize = 128;
+const MAX_STREAM_CHUNKS_PER_SESSION: usize = 256;
 
 fn format_tls_version(ver: Option<u16>) -> Option<String> {
     ver.map(|v| match v {
@@ -27,6 +32,145 @@ fn format_tls_version(ver: Option<u16>) -> Option<String> {
         0x0300 => "SSL 3.0".to_string(),
         other => format!("TLS {other:#06x}"),
     })
+}
+
+fn format_mac_bytes(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+fn estimate_hops_from_ttl(ttl: u8) -> u8 {
+    if ttl == 0 {
+        return 0;
+    }
+    if ttl <= 64 {
+        64u8.saturating_sub(ttl)
+    } else if ttl <= 128 {
+        128u8.saturating_sub(ttl)
+    } else {
+        255u8.saturating_sub(ttl)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StreamDirection {
+    ClientToServer,
+    ServerToClient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamChunk {
+    pub direction: StreamDirection,
+    pub timestamp_ns: i64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamTranscript {
+    pub total_bytes: usize,
+    pub truncated: bool,
+    pub chunks: Vec<StreamChunk>,
+}
+
+impl StreamTranscript {
+    pub fn append(&mut self, direction: StreamDirection, timestamp_ns: i64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let remaining = MAX_TRANSCRIPT_BYTES_PER_SESSION.saturating_sub(self.total_bytes);
+        if remaining == 0 {
+            self.truncated = true;
+            return;
+        }
+        let take = bytes.len().min(remaining);
+        if take < bytes.len() {
+            self.truncated = true;
+        }
+        let Some(slice) = bytes.get(..take) else {
+            return;
+        };
+        self.total_bytes = self.total_bytes.saturating_add(slice.len());
+
+        let can_coalesce = self.chunks.last().is_some_and(|last| {
+            last.direction == direction
+                && (self.chunks.len() >= MAX_STREAM_CHUNKS_PER_SESSION
+                    || timestamp_ns.saturating_sub(last.timestamp_ns).abs() < 1_000_000)
+        });
+        if can_coalesce {
+            if let Some(last) = self.chunks.last_mut() {
+                last.data.extend_from_slice(slice);
+                return;
+            }
+        }
+        if self.chunks.len() < MAX_STREAM_CHUNKS_PER_SESSION {
+            self.chunks.push(StreamChunk {
+                direction,
+                timestamp_ns,
+                data: slice.to_vec(),
+            });
+        } else if let Some(last) = self.chunks.last_mut() {
+            last.data.extend_from_slice(slice);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwimlaneEvent {
+    pub packet_index: u64,
+    pub timestamp_ns: i64,
+    pub direction: StreamDirection,
+    pub label: String,
+    pub detail: String,
+    pub is_anomaly: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FlowTraceKey {
+    pub client_ip: IpAddr,
+    pub client_port: u16,
+    pub server_ip: IpAddr,
+    pub server_port: u16,
+    pub proto: String,
+}
+
+impl FlowTraceKey {
+    pub fn from_tracked(flow: &TrackedFlow) -> Self {
+        Self {
+            client_ip: flow.client_ip,
+            client_port: flow.client_port,
+            server_ip: flow.server_ip,
+            server_port: flow.server_port,
+            proto: flow.proto.clone(),
+        }
+    }
+
+    pub fn safe_file_id(&self) -> String {
+        let raw = format!(
+            "{}_{}-{}_{}-{}",
+            self.client_ip, self.client_port, self.server_ip, self.server_port, self.proto
+        );
+        raw.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiFlowTrace {
+    pub key: FlowTraceKey,
+    pub transcript: StreamTranscript,
+    pub swimlane: Vec<SwimlaneEvent>,
+    pub observed_gateway_mac: Option<String>,
+    pub estimated_hops: Option<u8>,
+    pub interface: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +233,21 @@ pub struct TrackedFlow {
     pub retransmissions: u64,
     pub duplicate_acks: u64,
     pub out_of_order: u64,
+    #[serde(default)]
+    pub zero_window_stalls: u64,
+    #[serde(default)]
+    pub asn_info: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub interface: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SessionPathMeta {
+    observed_gateway_mac: Option<String>,
+    estimated_hops: Option<u8>,
+    interface: Option<String>,
 }
 
 pub struct CorrelationHub {
@@ -99,6 +258,9 @@ pub struct CorrelationHub {
     beacons: BoundedMap<(IpAddr, IpAddr, u16), BeaconEvaluation>,
     tracked_flows: BoundedMap<SessionKey, TrackedFlow>,
     process_by_endpoint: BoundedMap<(IpAddr, IpAddr, u16), ProcessInfo>,
+    session_transcripts: BoundedMap<SessionKey, StreamTranscript>,
+    session_swimlanes: BoundedMap<SessionKey, Vec<SwimlaneEvent>>,
+    session_path_meta: BoundedMap<SessionKey, SessionPathMeta>,
 }
 
 impl Default for CorrelationHub {
@@ -117,6 +279,9 @@ impl CorrelationHub {
             beacons: BoundedMap::new(MAX_CACHE_ENTRIES),
             tracked_flows: BoundedMap::new(MAX_CACHE_ENTRIES),
             process_by_endpoint: BoundedMap::new(MAX_CACHE_ENTRIES),
+            session_transcripts: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
+            session_swimlanes: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
+            session_path_meta: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
         }
     }
 
@@ -133,11 +298,164 @@ impl CorrelationHub {
         }
     }
 
+    fn proto_label_to_code(proto: &str) -> u8 {
+        match proto {
+            "TCP" => 6,
+            "UDP" | "QUIC" => 17,
+            "ICMP" => 1,
+            _ => 0,
+        }
+    }
+
+    fn build_swimlane_label_detail(analysis: &PacketAnalysis) -> (String, String, bool) {
+        let mut is_anomaly = analysis.tcp_health.retransmission
+            || analysis.tcp_health.out_of_order
+            || analysis.tcp_health.duplicate_ack
+            || analysis.tcp_health.zero_window;
+
+        let mut tags = Vec::new();
+        if analysis.tcp_health.retransmission {
+            tags.push("RETRANS");
+        }
+        if analysis.tcp_health.out_of_order {
+            tags.push("OOO");
+        }
+        if analysis.tcp_health.duplicate_ack {
+            tags.push("DUP-ACK");
+        }
+        if analysis.tcp_health.zero_window {
+            tags.push("ZERO-WIN");
+        }
+
+        let mut app_label: Option<String> = None;
+        for ev in &analysis.app_events {
+            match ev {
+                AppEvent::TlsHandshake {
+                    audit,
+                    client_hello,
+                    server_hello,
+                    ..
+                } => {
+                    if matches!(
+                        audit.status,
+                        PqcAuditStatus::PqcDowngrade | PqcAuditStatus::ObsoleteDraftPqc
+                    ) {
+                        is_anomaly = true;
+                    }
+                    let role = if server_hello.is_some() {
+                        if audit.hrr_seen {
+                            "HelloRetryRequest"
+                        } else {
+                            "ServerHello"
+                        }
+                    } else if client_hello.is_some() {
+                        "ClientHello"
+                    } else {
+                        "TLS Handshake"
+                    };
+                    let sni = audit
+                        .sni
+                        .as_deref()
+                        .map(|s| format!(" ({s})"))
+                        .unwrap_or_default();
+                    app_label = Some(format!("{role}{sni} [{}]", audit.status));
+                }
+                AppEvent::Http { message, .. } => {
+                    app_label = Some(match &message.kind {
+                        HttpKind::Request { method, path, .. } => format!("{method} {path}"),
+                        HttpKind::Response {
+                            status_code,
+                            reason,
+                            ..
+                        } => format!("HTTP {status_code} {reason}"),
+                    });
+                }
+                AppEvent::Dns(dns) => {
+                    let qname = dns
+                        .questions
+                        .first()
+                        .map(|q| q.name.as_str())
+                        .unwrap_or("-");
+                    app_label = Some(format!(
+                        "DNS {} {qname}",
+                        if dns.is_response { "Resp" } else { "Query" }
+                    ));
+                }
+                AppEvent::FtpCredential { command, .. } => {
+                    is_anomaly = true;
+                    app_label = Some(format!("FTP {command}"));
+                }
+            }
+        }
+
+        match &analysis.decoded.transport {
+            Some(TransportInfo::Tcp(t)) => {
+                let mut flags = Vec::new();
+                if t.flags.syn {
+                    flags.push("SYN");
+                }
+                if t.flags.ack {
+                    flags.push("ACK");
+                }
+                if t.flags.fin {
+                    flags.push("FIN");
+                }
+                if t.flags.rst {
+                    flags.push("RST");
+                    is_anomaly = true;
+                }
+                if t.flags.psh {
+                    flags.push("PSH");
+                }
+                let flag_str = if flags.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    flags.join("|")
+                };
+                let base_label = app_label.unwrap_or_else(|| flag_str.clone());
+                let label = if tags.is_empty() {
+                    base_label
+                } else {
+                    format!("{base_label} [{}]", tags.join(","))
+                };
+                let detail = format!(
+                    "flags={flag_str} seq={} ack={} len={} win={}",
+                    t.seq,
+                    t.ack_num,
+                    analysis.decoded.payload.len(),
+                    t.window
+                );
+                (label, detail, is_anomaly)
+            }
+            Some(TransportInfo::Udp(u)) => {
+                let base_label =
+                    app_label.unwrap_or_else(|| format!("UDP {}->{}", u.src_port, u.dst_port));
+                let detail = format!(
+                    "len={} payload={}B",
+                    u.length,
+                    analysis.decoded.payload.len()
+                );
+                (base_label, detail, is_anomaly)
+            }
+            Some(TransportInfo::Icmp) => (
+                "ICMP".to_string(),
+                format!("payload={}B", analysis.decoded.payload.len()),
+                is_anomaly,
+            ),
+            _ => (
+                "RAW".to_string(),
+                format!("len={}", analysis.decoded.raw_len),
+                is_anomaly,
+            ),
+        }
+    }
+
     pub fn observe(&mut self, analysis: &PacketAnalysis, attributor: &dyn ProcessAttributor) {
         if let Some(NetworkInfo::Ip {
             src_ip,
             dst_ip,
             proto,
+            ttl,
             ..
         }) = &analysis.decoded.network
         {
@@ -174,66 +492,151 @@ impl CorrelationHub {
                 (*src_ip, src_port, *dst_ip, dst_port)
             };
 
-            let flow = self
-                .tracked_flows
-                .get_or_insert_with(session_key, || TrackedFlow {
-                    client_ip: init_c_ip,
-                    client_port: init_c_port,
-                    server_ip: init_s_ip,
-                    server_port: init_s_port,
-                    proto: proto_label.to_string(),
-                    packets: 0,
-                    bytes: 0,
-                    first_seen_ns: ts_ns,
-                    last_seen_ns: ts_ns,
-                    process: None,
-                    sni: None,
-                    ja4: None,
-                    pqc_status: None,
-                    rtt_ns: None,
-                    retransmissions: 0,
-                    duplicate_acks: 0,
-                    out_of_order: 0,
-                });
+            let (
+                direction,
+                flow_client_ip,
+                flow_client_port,
+                flow_server_ip,
+                flow_server_port,
+                flow_packets,
+                flow_proc_missing,
+            ) = {
+                let flow = self
+                    .tracked_flows
+                    .get_or_insert_with(session_key, || TrackedFlow {
+                        client_ip: init_c_ip,
+                        client_port: init_c_port,
+                        server_ip: init_s_ip,
+                        server_port: init_s_port,
+                        proto: proto_label.to_string(),
+                        packets: 0,
+                        bytes: 0,
+                        first_seen_ns: ts_ns,
+                        last_seen_ns: ts_ns,
+                        process: None,
+                        sni: None,
+                        ja4: None,
+                        pqc_status: None,
+                        rtt_ns: None,
+                        retransmissions: 0,
+                        duplicate_acks: 0,
+                        out_of_order: 0,
+                        zero_window_stalls: 0,
+                        asn_info: None,
+                        country: None,
+                        interface: analysis.decoded.interface.clone(),
+                    });
 
-            flow.packets = flow.packets.saturating_add(1);
-            flow.bytes = flow
-                .bytes
-                .saturating_add(u64::from(analysis.decoded.raw_len));
-            if ts_ns < flow.first_seen_ns {
-                flow.first_seen_ns = ts_ns;
-            }
-            if ts_ns > flow.last_seen_ns {
-                flow.last_seen_ns = ts_ns;
-            }
+                flow.packets = flow.packets.saturating_add(1);
+                flow.bytes = flow
+                    .bytes
+                    .saturating_add(u64::from(analysis.decoded.raw_len));
+                if ts_ns < flow.first_seen_ns {
+                    flow.first_seen_ns = ts_ns;
+                }
+                if ts_ns > flow.last_seen_ns {
+                    flow.last_seen_ns = ts_ns;
+                }
+                if flow.interface.is_none() && analysis.decoded.interface.is_some() {
+                    flow.interface = analysis.decoded.interface.clone();
+                }
 
-            if let Some(rtt) = analysis.tcp_health.handshake_rtt_ns {
-                flow.rtt_ns = Some(rtt);
-            }
-            if analysis.tcp_health.retransmission {
-                flow.retransmissions = flow.retransmissions.saturating_add(1);
-            }
-            if analysis.tcp_health.duplicate_ack {
-                flow.duplicate_acks = flow.duplicate_acks.saturating_add(1);
-            }
-            if analysis.tcp_health.out_of_order {
-                flow.out_of_order = flow.out_of_order.saturating_add(1);
-            }
+                if let Some(rtt) = analysis.tcp_health.handshake_rtt_ns {
+                    flow.rtt_ns = Some(rtt);
+                }
+                if analysis.tcp_health.retransmission {
+                    flow.retransmissions = flow.retransmissions.saturating_add(1);
+                }
+                if analysis.tcp_health.duplicate_ack {
+                    flow.duplicate_acks = flow.duplicate_acks.saturating_add(1);
+                }
+                if analysis.tcp_health.out_of_order {
+                    flow.out_of_order = flow.out_of_order.saturating_add(1);
+                }
+                if analysis.tcp_health.zero_window {
+                    flow.zero_window_stalls = flow.zero_window_stalls.saturating_add(1);
+                }
 
-            if flow.process.is_none() && (flow.packets <= 4 || flow.packets % 16 == 1) {
+                let direction = if (*src_ip, src_port) == (flow.client_ip, flow.client_port) {
+                    StreamDirection::ClientToServer
+                } else {
+                    StreamDirection::ServerToClient
+                };
+
+                (
+                    direction,
+                    flow.client_ip,
+                    flow.client_port,
+                    flow.server_ip,
+                    flow.server_port,
+                    flow.packets,
+                    flow.process.is_none(),
+                )
+            };
+
+            if flow_proc_missing && (flow_packets <= 4 || flow_packets % 16 == 1) {
                 if let Some(ap) = attr_proto {
                     let resolved = attributor
-                        .resolve(ap, flow.client_ip, flow.client_port)
-                        .or_else(|| attributor.resolve(ap, flow.server_ip, flow.server_port));
+                        .resolve(ap, flow_client_ip, flow_client_port)
+                        .or_else(|| attributor.resolve(ap, flow_server_ip, flow_server_port));
                     if let Some(proc_info) = resolved {
-                        flow.process = Some(proc_info.clone());
-                        let ep = (flow.client_ip, flow.server_ip, flow.server_port);
+                        if let Some(flow) = self.tracked_flows.get_mut(&session_key) {
+                            flow.process = Some(proc_info.clone());
+                        }
+                        let ep = (flow_client_ip, flow_server_ip, flow_server_port);
                         let slot = self
                             .process_by_endpoint
                             .get_or_insert_with(ep, || proc_info.clone());
                         *slot = proc_info;
                     }
                 }
+            }
+
+            // Record path metadata (gateway MAC from outbound client packet + passive TTL hop count from inbound server packet)
+            let path_meta = self
+                .session_path_meta
+                .get_or_insert_with(session_key, SessionPathMeta::default);
+            if path_meta.interface.is_none() && analysis.decoded.interface.is_some() {
+                path_meta.interface = analysis.decoded.interface.clone();
+            }
+            if direction == StreamDirection::ClientToServer {
+                if let Some(dst_mac) = analysis.decoded.dst_mac {
+                    if path_meta.observed_gateway_mac.is_none() {
+                        path_meta.observed_gateway_mac = Some(format_mac_bytes(dst_mac));
+                    }
+                }
+            } else {
+                path_meta.estimated_hops = Some(estimate_hops_from_ttl(*ttl));
+            }
+
+            // Record in-order TCP reassembled payload (captured BEFORE ProtocolAnalyzer consumes buffer!)
+            // or UDP datagram payload into bounded bidirectional StreamTranscript.
+            let stream_bytes: &[u8] = match proto {
+                L4Proto::Tcp => &analysis.reassembled_bytes,
+                L4Proto::Udp => &analysis.decoded.payload,
+                _ => &[],
+            };
+            if !stream_bytes.is_empty() {
+                let transcript = self
+                    .session_transcripts
+                    .get_or_insert_with(session_key, StreamTranscript::default);
+                transcript.append(direction, ts_ns, stream_bytes);
+            }
+
+            // Record bounded per-session temporal SwimlaneEvents
+            let (swim_label, swim_detail, is_anomaly) = Self::build_swimlane_label_detail(analysis);
+            let swimlane = self
+                .session_swimlanes
+                .get_or_insert_with(session_key, Vec::new);
+            if swimlane.len() < MAX_SWIMLANE_EVENTS_PER_SESSION {
+                swimlane.push(SwimlaneEvent {
+                    packet_index: analysis.decoded.index,
+                    timestamp_ns: ts_ns,
+                    direction,
+                    label: swim_label,
+                    detail: swim_detail,
+                    is_anomaly,
+                });
             }
 
             let mut tls_update: Option<TlsFlowAudit> = None;
@@ -350,6 +753,36 @@ impl CorrelationHub {
         });
         flows.truncate(limit);
         flows
+    }
+
+    pub fn flow_trace(&self, flow: &TrackedFlow) -> UiFlowTrace {
+        let code = Self::proto_label_to_code(&flow.proto);
+        let sk = SessionKey::new(
+            flow.client_ip,
+            flow.client_port,
+            flow.server_ip,
+            flow.server_port,
+            code,
+        );
+        let transcript = self
+            .session_transcripts
+            .get(&sk)
+            .cloned()
+            .unwrap_or_default();
+        let swimlane = self.session_swimlanes.get(&sk).cloned().unwrap_or_default();
+        let meta = self.session_path_meta.get(&sk).cloned().unwrap_or_default();
+        UiFlowTrace {
+            key: FlowTraceKey::from_tracked(flow),
+            transcript,
+            swimlane,
+            observed_gateway_mac: meta.observed_gateway_mac,
+            estimated_hops: meta.estimated_hops,
+            interface: meta.interface.or_else(|| flow.interface.clone()),
+        }
+    }
+
+    pub fn traces_for_flows(&self, flows: &[TrackedFlow]) -> Vec<UiFlowTrace> {
+        flows.iter().map(|f| self.flow_trace(f)).collect()
     }
 
     pub fn build_storyboard(

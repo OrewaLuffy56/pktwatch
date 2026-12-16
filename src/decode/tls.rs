@@ -1,4 +1,4 @@
-use crate::decode::DecodeError;
+use crate::decode::{ByteSpan, DecodeError};
 
 pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
@@ -7,6 +7,19 @@ pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
 
 const MAX_TLS_RECORD_LEN: usize = 16 * 1024 + 2048;
 const MAX_TLS_HANDSHAKE_LEN: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TlsFieldSpans {
+    pub record_len: usize,
+    pub body_offset: Option<usize>,
+    pub version_span: Option<ByteSpan>,
+    pub cipher_span: Option<ByteSpan>,
+    pub sni_span: Option<ByteSpan>,
+    pub groups_span: Option<ByteSpan>,
+    pub alpn_span: Option<ByteSpan>,
+    pub supported_versions_span: Option<ByteSpan>,
+    pub key_share_span: Option<ByteSpan>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientHelloInfo {
@@ -21,6 +34,7 @@ pub struct ClientHelloInfo {
     pub alpn_protocols: Vec<Vec<u8>>,
     pub supported_versions: Vec<u16>,
     pub key_share_groups: Vec<u16>,
+    pub field_spans: TlsFieldSpans,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +46,7 @@ pub struct ServerHelloInfo {
     pub selected_version: Option<u16>,
     pub key_share_group: Option<u16>,
     pub extension_ids: Vec<u16>,
+    pub field_spans: TlsFieldSpans,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +181,7 @@ pub fn parse_tls_handshake_from_stream(buf: &[u8]) -> Result<TlsStreamParse, Dec
     }
 
     let mut offset = 0usize;
+    let mut record_count = 0usize;
     let mut handshake_bytes: Vec<u8> = Vec::new();
     let mut expected_total_hs_len: Option<usize> = None;
 
@@ -215,6 +231,7 @@ pub fn parse_tls_handshake_from_stream(buf: &[u8]) -> Result<TlsStreamParse, Dec
             ));
         }
         handshake_bytes.extend_from_slice(rec_payload);
+        record_count = record_count.saturating_add(1);
         offset = payload_end;
 
         if expected_total_hs_len.is_none() && handshake_bytes.len() >= 4 {
@@ -235,9 +252,20 @@ pub fn parse_tls_handshake_from_stream(buf: &[u8]) -> Result<TlsStreamParse, Dec
                 let msg_type = hs_rdr.read_u8()?;
                 let hs_len = hs_rdr.read_u24()?;
                 let body = hs_rdr.read_slice(hs_len)?;
+                let body_offset = if record_count == 1 { Some(9) } else { None };
                 let handshake = match msg_type {
-                    0x01 => TlsHandshake::ClientHello(parse_client_hello(body)?),
-                    0x02 => TlsHandshake::ServerHello(parse_server_hello(body)?),
+                    0x01 => {
+                        let mut ch = parse_client_hello(body)?;
+                        ch.field_spans.record_len = offset;
+                        ch.field_spans.body_offset = body_offset;
+                        TlsHandshake::ClientHello(ch)
+                    }
+                    0x02 => {
+                        let mut sh = parse_server_hello(body)?;
+                        sh.field_spans.record_len = offset;
+                        sh.field_spans.body_offset = body_offset;
+                        TlsHandshake::ServerHello(sh)
+                    }
                     other => TlsHandshake::OtherHandshake { msg_type: other },
                 };
                 return Ok(TlsStreamParse::Complete {
@@ -332,6 +360,10 @@ fn parse_key_share_ch(data: &[u8]) -> Result<Vec<u16>, DecodeError> {
 
 fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, DecodeError> {
     let mut rdr = CursorReader::new(body, "TLS ClientHello");
+    let mut field_spans = TlsFieldSpans {
+        version_span: Some(ByteSpan::new(0, 2)),
+        ..TlsFieldSpans::default()
+    };
     let legacy_version = rdr.read_u16()?;
     let random = rdr.read_array_32()?;
     let session_id_len = usize::from(rdr.read_u8()?);
@@ -343,7 +375,10 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, DecodeError> {
             "ClientHello cipher suites odd length".to_string(),
         ));
     }
+    let cipher_start = rdr.pos;
     let cipher_slice = rdr.read_slice(cipher_bytes_len)?;
+    field_spans.cipher_span =
+        (cipher_bytes_len > 0).then_some(ByteSpan::new(cipher_start, cipher_bytes_len));
     let mut cipher_suites = Vec::with_capacity(cipher_bytes_len / 2);
     for chunk in cipher_slice.as_chunks::<2>().0 {
         cipher_suites.push(u16::from_be_bytes(*chunk));
@@ -363,22 +398,27 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, DecodeError> {
 
     if rdr.remaining() >= 2 {
         let exts_len = usize::from(rdr.read_u16()?);
+        let exts_base = rdr.pos;
         let exts_slice = rdr.read_slice(exts_len)?;
         let mut ext_rdr = CursorReader::new(exts_slice, "TLS ClientHello Extensions");
         while ext_rdr.remaining() > 0 {
+            let ext_start = exts_base.saturating_add(ext_rdr.pos);
             let ext_type = ext_rdr.read_u16()?;
             let ext_len = usize::from(ext_rdr.read_u16()?);
             let ext_data = ext_rdr.read_slice(ext_len)?;
+            let ext_total_len = 4usize.saturating_add(ext_len);
             extension_ids.push(ext_type);
 
             match ext_type {
                 0x0000 => {
                     has_sni_ext = true;
+                    field_spans.sni_span = Some(ByteSpan::new(ext_start, ext_total_len));
                     if let Ok(parsed_sni) = parse_sni(ext_data) {
                         sni = parsed_sni;
                     }
                 }
                 0x000a => {
+                    field_spans.groups_span = Some(ByteSpan::new(ext_start, ext_total_len));
                     supported_groups =
                         parse_u16_len_prefixed_list(ext_data, "TLS supported_groups")?;
                 }
@@ -387,12 +427,16 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, DecodeError> {
                         parse_u16_len_prefixed_list(ext_data, "TLS signature_algorithms")?;
                 }
                 0x0010 => {
+                    field_spans.alpn_span = Some(ByteSpan::new(ext_start, ext_total_len));
                     alpn_protocols = parse_alpn(ext_data)?;
                 }
                 0x002b => {
+                    field_spans.supported_versions_span =
+                        Some(ByteSpan::new(ext_start, ext_total_len));
                     supported_versions = parse_supported_versions_ch(ext_data)?;
                 }
                 0x0033 => {
+                    field_spans.key_share_span = Some(ByteSpan::new(ext_start, ext_total_len));
                     key_share_groups = parse_key_share_ch(ext_data)?;
                 }
                 _ => {}
@@ -412,11 +456,16 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, DecodeError> {
         alpn_protocols,
         supported_versions,
         key_share_groups,
+        field_spans,
     })
 }
 
 fn parse_server_hello(body: &[u8]) -> Result<ServerHelloInfo, DecodeError> {
     let mut rdr = CursorReader::new(body, "TLS ServerHello");
+    let mut field_spans = TlsFieldSpans {
+        version_span: Some(ByteSpan::new(0, 2)),
+        ..TlsFieldSpans::default()
+    };
     let legacy_version = rdr.read_u16()?;
     let random = rdr.read_array_32()?;
     let is_hello_retry_request = random == HELLO_RETRY_REQUEST_RANDOM;
@@ -424,7 +473,9 @@ fn parse_server_hello(body: &[u8]) -> Result<ServerHelloInfo, DecodeError> {
     let session_id_len = usize::from(rdr.read_u8()?);
     rdr.skip(session_id_len)?;
 
+    let cipher_pos = rdr.pos;
     let cipher_suite = rdr.read_u16()?;
+    field_spans.cipher_span = Some(ByteSpan::new(cipher_pos, 2));
     let _compression_method = rdr.read_u8()?;
 
     let mut extension_ids = Vec::new();
@@ -433,21 +484,27 @@ fn parse_server_hello(body: &[u8]) -> Result<ServerHelloInfo, DecodeError> {
 
     if rdr.remaining() >= 2 {
         let exts_len = usize::from(rdr.read_u16()?);
+        let exts_base = rdr.pos;
         let exts_slice = rdr.read_slice(exts_len)?;
         let mut ext_rdr = CursorReader::new(exts_slice, "TLS ServerHello Extensions");
         while ext_rdr.remaining() > 0 {
+            let ext_start = exts_base.saturating_add(ext_rdr.pos);
             let ext_type = ext_rdr.read_u16()?;
             let ext_len = usize::from(ext_rdr.read_u16()?);
             let ext_data = ext_rdr.read_slice(ext_len)?;
+            let ext_total_len = 4usize.saturating_add(ext_len);
             extension_ids.push(ext_type);
 
             match ext_type {
                 0x002b => {
+                    field_spans.supported_versions_span =
+                        Some(ByteSpan::new(ext_start, ext_total_len));
                     let mut v_rdr =
                         CursorReader::new(ext_data, "TLS ServerHello supported_versions");
                     selected_version = Some(v_rdr.read_u16()?);
                 }
                 0x0033 => {
+                    field_spans.key_share_span = Some(ByteSpan::new(ext_start, ext_total_len));
                     let mut ks_rdr = CursorReader::new(ext_data, "TLS ServerHello key_share");
                     let group = ks_rdr.read_u16()?;
                     if ks_rdr.remaining() >= 2 {
@@ -471,5 +528,6 @@ fn parse_server_hello(body: &[u8]) -> Result<ServerHelloInfo, DecodeError> {
         selected_version,
         key_share_group,
         extension_ids,
+        field_spans,
     })
 }

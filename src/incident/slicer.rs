@@ -255,10 +255,13 @@ impl EvidenceSlicer {
                 let key = (pkt.link_type, pkt.interface.clone());
                 let iface_id = *iface_map.get(&key)?;
                 let ts_nonneg = pkt.timestamp_ns.max(0) as u64;
+                let orig_len = pkt
+                    .orig_len
+                    .max(u32::try_from(pkt.data.len()).unwrap_or(u32::MAX));
                 let epb = EnhancedPacketBlock {
                     interface_id: iface_id,
                     timestamp: Duration::from_nanos(ts_nonneg),
-                    original_len: pkt.orig_len,
+                    original_len: orig_len,
                     data: Cow::Borrowed(pkt.data.as_slice()),
                     options: Vec::new(),
                 };
@@ -295,7 +298,10 @@ impl EvidenceSlicer {
             let ts_nonneg = pkt.timestamp_ns.max(0) as u64;
             let secs = ts_nonneg / 1_000_000_000;
             let nanos = (ts_nonneg % 1_000_000_000) as u32;
-            let pcap_pkt = PcapPacket::new(Duration::new(secs, nanos), pkt.orig_len, &pkt.data);
+            let orig_len = pkt
+                .orig_len
+                .max(u32::try_from(pkt.data.len()).unwrap_or(u32::MAX));
+            let pcap_pkt = PcapPacket::new(Duration::new(secs, nanos), orig_len, &pkt.data);
             if writer.write_packet(&pcap_pkt).is_ok() {
                 written = written.saturating_add(1);
             }
