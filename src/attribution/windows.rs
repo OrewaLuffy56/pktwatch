@@ -45,6 +45,17 @@ fn decode_mib_port(raw_dword: u32) -> u16 {
     u16::from_be((raw_dword & 0xFFFF) as u16)
 }
 
+/// Converts Win32 `u32`-aligned MIB table storage into exact byte slice up to `written_bytes`.
+pub fn words_to_bounded_bytes(words: Vec<u32>, written_bytes: usize) -> Vec<u8> {
+    let cap = words.len().saturating_mul(4);
+    let take_len = written_bytes.min(cap);
+    words
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .take(take_len)
+        .collect()
+}
+
 /// Parses raw bytes returned by Windows `GetExtendedTcpTable(..., AF_INET, TCP_TABLE_OWNER_PID_ALL)`.
 /// Row ABI layout (`MIB_TCPROW_OWNER_PID`, 24 bytes):
 /// `dwState(4) | dwLocalAddr(4) | dwLocalPort(4) | dwRemoteAddr(4) | dwRemotePort(4) | dwOwningPid(4)`.
@@ -276,8 +287,53 @@ impl WindowsAttributor {
         }
     }
 
-    fn query_tcp_bytes(af: u32) -> Vec<u8> {
+    fn query_mib_table_bytes<F>(mut query_fn: F) -> Vec<u8>
+    where
+        F: FnMut(*mut core::ffi::c_void, &mut u32) -> u32,
+    {
         use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+        const MAX_MIB_TABLE_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_ATTEMPTS: usize = 4;
+
+        let mut size: u32 = 0;
+        let res = query_fn(core::ptr::null_mut(), &mut size);
+        if res != ERROR_INSUFFICIENT_BUFFER && res != 0 {
+            return Vec::new();
+        }
+        let mut alloc_bytes = usize::try_from(size.max(4096))
+            .unwrap_or(65536)
+            .min(MAX_MIB_TABLE_BYTES);
+
+        for _ in 0..MAX_ATTEMPTS {
+            let word_len = alloc_bytes.div_ceil(4).max(1);
+            let buf_bytes = word_len.saturating_mul(4);
+            let mut words = vec![0u32; word_len];
+            let mut out_size = u32::try_from(buf_bytes).unwrap_or(u32::MAX);
+            let res2 = query_fn(
+                words.as_mut_ptr().cast::<core::ffi::c_void>(),
+                &mut out_size,
+            );
+            if res2 == 0 {
+                let written = usize::try_from(out_size).unwrap_or(buf_bytes);
+                return words_to_bounded_bytes(words, written);
+            }
+            if res2 == ERROR_INSUFFICIENT_BUFFER {
+                let requested = usize::try_from(out_size).unwrap_or(0);
+                let next = requested
+                    .max(alloc_bytes.saturating_mul(2))
+                    .min(MAX_MIB_TABLE_BYTES);
+                if next <= alloc_bytes {
+                    break;
+                }
+                alloc_bytes = next;
+            } else {
+                return Vec::new();
+            }
+        }
+        Vec::new()
+    }
+
+    fn query_tcp_bytes(af: u32) -> Vec<u8> {
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
             TCP_TABLE_OWNER_PID_ALL,
@@ -285,129 +341,74 @@ impl WindowsAttributor {
         const _: () = assert!(core::mem::size_of::<MIB_TCPROW_OWNER_PID>() == 24);
         const _: () = assert!(core::mem::size_of::<MIB_TCP6ROW_OWNER_PID>() == 56);
 
-        let mut size: u32 = 0;
-        // SAFETY: passing null buffer with size=0 requests required buffer size.
-        let res = unsafe {
-            GetExtendedTcpTable(
-                core::ptr::null_mut(),
-                &mut size,
-                0,
-                af,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            )
-        };
-        if res != ERROR_INSUFFICIENT_BUFFER && res != 0 {
-            return Vec::new();
-        }
-        let alloc_size = usize::try_from(size.max(4096))
-            .unwrap_or(65536)
-            .min(16 * 1024 * 1024);
-        let mut buf = vec![0u8; alloc_size];
-        let mut out_size = alloc_size as u32;
-        // SAFETY: `buf` has at least `out_size` bytes allocated cleanly.
-        let res2 = unsafe {
-            GetExtendedTcpTable(
-                buf.as_mut_ptr().cast(),
-                &mut out_size,
-                0,
-                af,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            )
-        };
-        if res2 != 0 {
-            return Vec::new();
-        }
-        buf.truncate(
-            usize::try_from(out_size)
-                .unwrap_or(buf.len())
-                .min(buf.len()),
-        );
-        buf
+        Self::query_mib_table_bytes(|ptr, sz| {
+            // SAFETY: `ptr` is either null (with `*sz == 0` size probe) or points to a DWORD-aligned buffer of `*sz` bytes.
+            unsafe { GetExtendedTcpTable(ptr, sz, 0, af, TCP_TABLE_OWNER_PID_ALL, 0) }
+        })
     }
 
     fn query_udp_bytes(af: u32) -> Vec<u8> {
-        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             GetExtendedUdpTable, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, UDP_TABLE_OWNER_PID,
         };
         const _: () = assert!(core::mem::size_of::<MIB_UDPROW_OWNER_PID>() == 12);
         const _: () = assert!(core::mem::size_of::<MIB_UDP6ROW_OWNER_PID>() == 28);
 
-        let mut size: u32 = 0;
-        // SAFETY: passing null buffer with size=0 requests required buffer size.
-        let res = unsafe {
-            GetExtendedUdpTable(
-                core::ptr::null_mut(),
-                &mut size,
-                0,
-                af,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-        if res != ERROR_INSUFFICIENT_BUFFER && res != 0 {
-            return Vec::new();
-        }
-        let alloc_size = usize::try_from(size.max(4096))
-            .unwrap_or(65536)
-            .min(16 * 1024 * 1024);
-        let mut buf = vec![0u8; alloc_size];
-        let mut out_size = alloc_size as u32;
-        // SAFETY: `buf` has at least `out_size` bytes allocated cleanly.
-        let res2 = unsafe {
-            GetExtendedUdpTable(
-                buf.as_mut_ptr().cast(),
-                &mut out_size,
-                0,
-                af,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-        if res2 != 0 {
-            return Vec::new();
-        }
-        buf.truncate(
-            usize::try_from(out_size)
-                .unwrap_or(buf.len())
-                .min(buf.len()),
-        );
-        buf
+        Self::query_mib_table_bytes(|ptr, sz| {
+            // SAFETY: `ptr` is either null (with `*sz == 0` size probe) or points to a DWORD-aligned buffer of `*sz` bytes.
+            unsafe { GetExtendedUdpTable(ptr, sz, 0, af, UDP_TABLE_OWNER_PID, 0) }
+        })
     }
 
     fn resolve_pid_info(pid: u32) -> ProcessInfo {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, INVALID_HANDLE_VALUE,
+        };
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
         };
+        const MAX_WIN_PATH_UTF16: usize = 32_768;
 
         let mut exe_path: Option<String> = None;
         let mut comm = format!("pid_{pid}");
 
-        // SAFETY: OpenProcess returns null on permission denied / exited PID, always checked before deref.
+        // SAFETY: OpenProcess returns null or INVALID_HANDLE_VALUE on denial/exit; both are checked before use.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if !handle.is_null() {
-            let mut wbuf = vec![0u16; 1024];
-            let mut wlen = wbuf.len() as u32;
-            // SAFETY: `wbuf` is mutable UTF-16 buffer of length `wlen`.
-            let ok = unsafe { QueryFullProcessImageNameW(handle, 0, wbuf.as_mut_ptr(), &mut wlen) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let mut cap = 1024usize;
+            let mut resolved_path: Option<String> = None;
+            loop {
+                let mut wbuf = vec![0u16; cap];
+                let mut wlen = u32::try_from(wbuf.len()).unwrap_or(u32::MAX);
+                // SAFETY: `handle` is valid and `wbuf` has initialized `wlen` UTF-16 code units.
+                let ok =
+                    unsafe { QueryFullProcessImageNameW(handle, 0, wbuf.as_mut_ptr(), &mut wlen) };
+                if ok != 0 && wlen > 0 {
+                    let used = usize::try_from(wlen).unwrap_or(0).min(wbuf.len());
+                    if let Some(slice) = wbuf.get(..used) {
+                        let s = String::from_utf16_lossy(slice);
+                        if !s.is_empty() {
+                            resolved_path = Some(s);
+                        }
+                    }
+                    break;
+                }
+                // SAFETY: querying thread-local Win32 error code immediately after failed call.
+                let err = unsafe { GetLastError() };
+                if err != ERROR_INSUFFICIENT_BUFFER || cap >= MAX_WIN_PATH_UTF16 {
+                    break;
+                }
+                cap = cap.saturating_mul(2).min(MAX_WIN_PATH_UTF16);
+            }
             // SAFETY: closing valid process handle obtained from OpenProcess above.
             unsafe {
                 CloseHandle(handle);
             }
-            if ok != 0 && wlen > 0 {
-                let slice = wbuf
-                    .get(..usize::try_from(wlen).unwrap_or(0))
-                    .unwrap_or(&[]);
-                let path_str = String::from_utf16_lossy(slice);
-                if !path_str.is_empty() {
-                    if let Some(name) = Path::new(&path_str).file_name().and_then(|n| n.to_str()) {
-                        comm = name.to_string();
-                    }
-                    exe_path = Some(path_str);
+            if let Some(path_str) = resolved_path {
+                if let Some(name) = Path::new(&path_str).file_name().and_then(|n| n.to_str()) {
+                    comm = name.to_string();
                 }
+                exe_path = Some(path_str);
             }
         }
 
@@ -623,5 +624,51 @@ mod tests {
         assert!(parse_mib_udp4_bytes(&evil).is_empty());
         assert!(parse_mib_udp6_bytes(&evil).is_empty());
         assert!(parse_mib_tcp4_bytes(&[]).is_empty());
+        assert!(parse_mib_udp4_bytes(&[1, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn words_to_bounded_bytes_handles_exact_odd_clamped_and_aligned_mib_rows() {
+        // Exact, odd-byte length, and out_size > capacity clamping
+        assert_eq!(words_to_bounded_bytes(vec![0x0403_0201], 4).len(), 4);
+        assert_eq!(
+            words_to_bounded_bytes(vec![0x0403_0201, 0x0807_0605], 5),
+            [
+                0x0403_0201u32.to_ne_bytes()[0],
+                0x0403_0201u32.to_ne_bytes()[1],
+                0x0403_0201u32.to_ne_bytes()[2],
+                0x0403_0201u32.to_ne_bytes()[3],
+                0x0807_0605u32.to_ne_bytes()[0],
+            ]
+        );
+        assert_eq!(words_to_bounded_bytes(vec![1, 2], 999).len(), 8);
+        assert!(words_to_bounded_bytes(vec![], 16).is_empty());
+
+        // Round-trip DWORD-aligned MIB_TCPROW_OWNER_PID (count + 24-byte row = 7 u32s)
+        let mut raw_le = Vec::new();
+        raw_le.extend_from_slice(&1u32.to_le_bytes()); // dwNumEntries
+        raw_le.extend_from_slice(&5u32.to_le_bytes()); // dwState
+        raw_le.extend_from_slice(&[192, 168, 29, 123]); // dwLocalAddr
+        push_port_be_as_le_dword(&mut raw_le, 51001);
+        raw_le.extend_from_slice(&[140, 82, 114, 25]); // dwRemoteAddr
+        push_port_be_as_le_dword(&mut raw_le, 443);
+        raw_le.extend_from_slice(&4412u32.to_le_bytes()); // dwOwningPid
+
+        let words: Vec<u32> = raw_le
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_ne_bytes)
+            .collect();
+        let bytes = words_to_bounded_bytes(words, 28);
+        let parsed = parse_mib_tcp4_bytes(&bytes);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].local_ip,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 29, 123))
+        );
+        assert_eq!(parsed[0].local_port, 51001);
+        assert_eq!(parsed[0].pid, 4412);
     }
 }

@@ -2877,29 +2877,33 @@ fn phase2_ui_inspector_quick_filter_export_and_localhost_web_sse() {
     let pkt_clone = raw_pkt.clone();
     let stop_headless = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_headless);
-    let pipe_thread = std::thread::spawn(move || {
-        let mut pkts = std::collections::VecDeque::new();
-        pkts.push_back(pkt_clone);
-        let src = GatedSource {
-            pkts,
-            ready_tx: Some(ready_tx),
-            release_rx,
-        };
-        run_full_source_pipeline_with_ui(
-            Box::new(src),
-            FullAnalysisOptions {
-                evidence_dir: ev_dir,
-                sqlite_path: None,
-                is_live: true,
-                enable_evidence_slicer: false,
-                web_enabled: true,
-                web_port,
-                ..FullAnalysisOptions::default()
-            },
-            stop_bg,
-            None, // Headless: ui_tx MUST NOT be required for --web snapshots!
-        )
-    });
+    let pipe_thread = std::thread::Builder::new()
+        .name("test-pipe".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut pkts = std::collections::VecDeque::new();
+            pkts.push_back(pkt_clone);
+            let src = GatedSource {
+                pkts,
+                ready_tx: Some(ready_tx),
+                release_rx,
+            };
+            run_full_source_pipeline_with_ui(
+                Box::new(src),
+                FullAnalysisOptions {
+                    evidence_dir: ev_dir,
+                    sqlite_path: None,
+                    is_live: true,
+                    enable_evidence_slicer: false,
+                    web_enabled: true,
+                    web_port,
+                    ..FullAnalysisOptions::default()
+                },
+                stop_bg,
+                None, // Headless: ui_tx MUST NOT be required for --web snapshots!
+            )
+        })
+        .expect("spawn pipe_thread");
 
     ready_rx
         .recv_timeout(Duration::from_secs(5))

@@ -543,19 +543,22 @@ fn run_full_source_pipeline_internal(
         .unwrap_or(60)
         .saturating_mul(1_000_000_000);
     let mut local_ring = if shared_ring.is_none() {
-        Some(RingBuffer::new(
+        Some(Box::new(RingBuffer::new(
             ring_age_ns,
             options.config.slicer.ring_max_bytes,
-        ))
+        )))
     } else {
         None
     };
-    let mut proto_analyzer = ProtocolAnalyzer::new(ReassemblerConfig::default());
-    let mut correlation = CorrelationHub::with_mmdb_paths(&options.mmdb_paths);
+    let mut proto_analyzer = Box::new(ProtocolAnalyzer::new(ReassemblerConfig::default()));
+    let mut correlation = Box::new(CorrelationHub::with_mmdb_paths(&options.mmdb_paths));
     correlation.set_live_os_hints(options.is_live);
     proto_analyzer.set_local_ips(correlation.local_ips().iter().copied());
-    let mut alert_engine = AlertEngine::new(options.config.clone(), options.is_live);
-    let mut slicer = EvidenceSlicer::new(options.evidence_dir.clone(), &options.config.slicer);
+    let mut alert_engine = Box::new(AlertEngine::new(options.config.clone(), options.is_live));
+    let mut slicer = Box::new(EvidenceSlicer::new(
+        options.evidence_dir.clone(),
+        &options.config.slicer,
+    ));
 
     let mut storyboards: HashMap<u64, IncidentStoryboard> = HashMap::new();
     let mut alert_order: Vec<u64> = Vec::new();
@@ -905,6 +908,7 @@ pub fn run_tui_pipeline(
     let analyzer_ring = Arc::clone(&shared_ring);
     let analyzer_handle = std::thread::Builder::new()
         .name("pktwatch-analyzer".to_string())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             run_full_source_pipeline_internal(
                 source,

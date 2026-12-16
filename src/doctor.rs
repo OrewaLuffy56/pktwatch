@@ -240,38 +240,13 @@ fn check_macos_bpf_readiness() -> DoctorCheck {
 #[cfg(target_os = "windows")]
 fn check_windows_npcap_readiness() -> (DoctorCheck, bool) {
     use std::path::Path;
-    use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryW, SetDllDirectoryW};
 
     let system32_npcap = Path::new(r"C:\Windows\System32\Npcap");
     let wpcap_npcap_path = system32_npcap.join("wpcap.dll");
     let packet_npcap_path = system32_npcap.join("Packet.dll");
 
-    if system32_npcap.is_dir() {
-        let wide_dir: Vec<u16> = r"C:\Windows\System32\Npcap"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let _ = SetDllDirectoryW(wide_dir.as_ptr());
-        }
-    }
-
-    let can_load_dll = |dll_name: &str| -> bool {
-        let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
-        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if !handle.is_null() {
-            unsafe {
-                let _ = FreeLibrary(handle);
-            }
-            true
-        } else {
-            false
-        }
-    };
-
-    let wpcap_loaded = can_load_dll("wpcap.dll");
-    let packet_loaded = can_load_dll("Packet.dll");
+    let wpcap_loaded = crate::capture::probe_windows_dll("wpcap.dll");
+    let packet_loaded = crate::capture::probe_windows_dll("Packet.dll");
     let npcap_dir_has_wpcap = wpcap_npcap_path.is_file();
     let npcap_dir_has_packet = packet_npcap_path.is_file();
 

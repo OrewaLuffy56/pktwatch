@@ -25,33 +25,10 @@ pub struct CaptureDeviceInfo {
 pub fn ensure_npcap_ready() -> Result<(), CaptureError> {
     #[cfg(target_os = "windows")]
     {
-        use std::path::Path;
-        use windows_sys::Win32::Foundation::FreeLibrary;
-        use windows_sys::Win32::System::LibraryLoader::{LoadLibraryW, SetDllDirectoryW};
-
-        let npcap_dir = Path::new(r"C:\Windows\System32\Npcap");
-        if npcap_dir.is_dir() {
-            let wide_dir: Vec<u16> = r"C:\Windows\System32\Npcap"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            unsafe {
-                let _ = SetDllDirectoryW(wide_dir.as_ptr());
-            }
-        }
-
-        let wpcap_wide: Vec<u16> = "wpcap.dll"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let handle = unsafe { LoadLibraryW(wpcap_wide.as_ptr()) };
-        if handle.is_null() {
+        if !super::probe_windows_dll("wpcap.dll") {
             return Err(CaptureError::NpcapUnavailable(
                 "wpcap.dll not found. Install Npcap (WinPcap API-compatible mode) from https://npcap.com/ or run offline replay (`pktwatch <file.pcap>`).".to_string(),
             ));
-        }
-        unsafe {
-            let _ = FreeLibrary(handle);
         }
     }
     Ok(())

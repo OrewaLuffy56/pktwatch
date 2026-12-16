@@ -79,6 +79,7 @@ impl StorageDispatcher {
 
         let handle = thread::Builder::new()
             .name("pktwatch-storage".to_string())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut sqlite = cfg
                     .sqlite_path
@@ -92,6 +93,7 @@ impl StorageDispatcher {
                 let webhook_rt = cfg.webhook_url.as_ref().and_then(|_| {
                     tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(1)
+                        .thread_stack_size(4 * 1024 * 1024)
                         .enable_all()
                         .build()
                         .ok()

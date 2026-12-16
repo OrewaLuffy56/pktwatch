@@ -1264,24 +1264,27 @@ impl AppState {
         let status_slot = Arc::clone(&self.async_status);
 
         self.set_status(format!("Exporting {} packets...", packets.len()));
-        std::thread::spawn(move || {
-            let msg = match EvidenceSlicer::export_packets_slice(
-                &evidence_dir,
-                export_id,
-                &label,
-                &packets,
-            ) {
-                Some(done) => format!(
-                    "Exported {} pkts -> {}",
-                    done.packet_count,
-                    done.path.display()
-                ),
-                None => "Export failed (unable to write evidence file)".to_string(),
-            };
-            if let Ok(mut guard) = status_slot.lock() {
-                *guard = Some(msg);
-            }
-        });
+        let _ = std::thread::Builder::new()
+            .name("pktwatch-export".to_string())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                let msg = match EvidenceSlicer::export_packets_slice(
+                    &evidence_dir,
+                    export_id,
+                    &label,
+                    &packets,
+                ) {
+                    Some(done) => format!(
+                        "Exported {} pkts -> {}",
+                        done.packet_count,
+                        done.path.display()
+                    ),
+                    None => "Export failed (unable to write evidence file)".to_string(),
+                };
+                if let Ok(mut guard) = status_slot.lock() {
+                    *guard = Some(msg);
+                }
+            });
     }
 
     fn export_file_id(&self) -> String {
@@ -1456,30 +1459,33 @@ impl AppState {
                 if let Ok(mut cache) = cache_arc.lock() {
                     cache.insert(ip, vec!["probing path...".to_string()]);
                 }
-                std::thread::spawn(move || {
-                    let ip_str = ip.to_string();
-                    #[cfg(target_os = "windows")]
-                    let out = Command::new("tracert")
-                        .args(["-d", "-h", "12", "-w", "1000", &ip_str])
-                        .output();
-                    #[cfg(not(target_os = "windows"))]
-                    let out = Command::new("traceroute")
-                        .args(["-n", "-m", "12", "-w", "1", &ip_str])
-                        .output();
+                let _ = std::thread::Builder::new()
+                    .name("pktwatch-probe".to_string())
+                    .stack_size(4 * 1024 * 1024)
+                    .spawn(move || {
+                        let ip_str = ip.to_string();
+                        #[cfg(target_os = "windows")]
+                        let out = Command::new("tracert")
+                            .args(["-d", "-h", "12", "-w", "1000", &ip_str])
+                            .output();
+                        #[cfg(not(target_os = "windows"))]
+                        let out = Command::new("traceroute")
+                            .args(["-n", "-m", "12", "-w", "1", &ip_str])
+                            .output();
 
-                    let lines = match out {
-                        Ok(o) => String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .take(14)
-                            .map(|l| l.trim().to_string())
-                            .filter(|l| !l.is_empty())
-                            .collect(),
-                        Err(err) => vec![format!("probe unavailable: {err}")],
-                    };
-                    if let Ok(mut cache) = cache_arc.lock() {
-                        cache.insert(ip, lines);
-                    }
-                });
+                        let lines = match out {
+                            Ok(o) => String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .take(14)
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                                .collect(),
+                            Err(err) => vec![format!("probe unavailable: {err}")],
+                        };
+                        if let Ok(mut cache) = cache_arc.lock() {
+                            cache.insert(ip, lines);
+                        }
+                    });
             }
         }
     }

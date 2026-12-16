@@ -51,6 +51,7 @@ impl WebServerHandle {
 
         let handle = thread::Builder::new()
             .name("pktwatch-web".to_string())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -81,7 +82,7 @@ impl WebServerHandle {
                                 let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                                     tokio::spawn(async move {
                                         let mut s = stream;
-                                        let mut sink = [0u8; 1024];
+                                        let mut sink = vec![0u8; 1024];
                                         let _ = tokio::time::timeout(
                                             Duration::from_millis(50),
                                             s.read(&mut sink),
@@ -148,7 +149,7 @@ impl Drop for WebServerHandle {
 }
 
 async fn read_request_line(stream: &mut TcpStream) -> io::Result<Option<(String, String)>> {
-    let mut buf = [0u8; MAX_HTTP_REQ_BYTES];
+    let mut buf = vec![0u8; MAX_HTTP_REQ_BYTES];
     let mut filled = 0usize;
     loop {
         let Some(dst) = buf.get_mut(filled..) else {

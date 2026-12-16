@@ -62,9 +62,23 @@ jobs:
         run: cargo clippy --no-default-features --all-targets -- -D warnings
 
       - name: Test (default features)
+        if: runner.os != 'Windows'
         run: cargo test
 
+      - name: Test (default features, Windows diagnostics)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::cargo test failed on Windows ($LASTEXITCODE); re-running pipeline_integration serially with --nocapture to identify the failing/crashing test"
+            cargo test --test pipeline_integration -- --test-threads=1 --nocapture
+            exit 1
+          }
+
       - name: Test (--no-default-features)
+        if: ${{ !cancelled() }}
         run: cargo test --no-default-features
 
       - name: Build release

@@ -16,6 +16,55 @@ use serde::{Deserialize, Serialize};
 pub const PACKET_CHANNEL_CAPACITY: usize = 8192;
 pub const MERGE_REORDER_WINDOW_NS: i64 = 25_000_000;
 pub const MERGE_REORDER_MAX_PACKETS: usize = 512;
+const CAPTURE_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(target_os = "windows")]
+static NPCAP_DLL_DIR_INIT: std::sync::Once = std::sync::Once::new();
+#[cfg(target_os = "windows")]
+static WINDOWS_DLL_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "windows")]
+pub(crate) fn ensure_windows_npcap_dll_dir() {
+    NPCAP_DLL_DIR_INIT.call_once(|| {
+        use std::path::Path;
+        use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+
+        let npcap_dir = Path::new(r"C:\Windows\System32\Npcap");
+        if npcap_dir.is_dir() {
+            let wide_dir: Vec<u16> = r"C:\Windows\System32\Npcap"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide_dir` is nul-terminated UTF-16 and runs inside `Once` before concurrent probes.
+            unsafe {
+                let _ = SetDllDirectoryW(wide_dir.as_ptr());
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn probe_windows_dll(dll_name: &str) -> bool {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+    ensure_windows_npcap_dll_dir();
+    let _guard = WINDOWS_DLL_PROBE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is nul-terminated UTF-16 and loader probing is serialized by `WINDOWS_DLL_PROBE_LOCK`.
+    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if !handle.is_null() {
+        // SAFETY: `handle` is non-null module handle returned by `LoadLibraryW`.
+        unsafe {
+            let _ = FreeLibrary(handle);
+        }
+        true
+    } else {
+        false
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LinkType {
@@ -170,6 +219,7 @@ impl MergedPacketSource {
             let dropped_clone = Arc::clone(&dropped_packets);
             let handle_res = thread::Builder::new()
                 .name(format!("pktwatch-iface-{idx}"))
+                .stack_size(CAPTURE_WORKER_STACK_BYTES)
                 .spawn(move || {
                     while !stop_clone.load(Ordering::Relaxed) {
                         match source.next_packet() {
@@ -311,6 +361,7 @@ pub fn spawn_capture_thread(
 ) -> JoinHandle<Result<(), CaptureError>> {
     thread::Builder::new()
         .name("pktwatch-capture".to_string())
+        .stack_size(CAPTURE_WORKER_STACK_BYTES)
         .spawn(move || {
             let result = (|| -> Result<(), CaptureError> {
                 while !stop.load(Ordering::Relaxed) {
