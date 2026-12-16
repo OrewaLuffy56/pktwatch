@@ -60,7 +60,13 @@ impl SessionKey {
     }
 
     fn from_flow(flow: FlowKey, proto_code: u8) -> Self {
-        Self::new(flow.src_ip, flow.src_port, flow.dst_ip, flow.dst_port, proto_code)
+        Self::new(
+            flow.src_ip,
+            flow.src_port,
+            flow.dst_ip,
+            flow.dst_port,
+            proto_code,
+        )
     }
 }
 
@@ -168,28 +174,32 @@ impl CorrelationHub {
                 (*src_ip, src_port, *dst_ip, dst_port)
             };
 
-            let flow = self.tracked_flows.get_or_insert_with(session_key, || TrackedFlow {
-                client_ip: init_c_ip,
-                client_port: init_c_port,
-                server_ip: init_s_ip,
-                server_port: init_s_port,
-                proto: proto_label.to_string(),
-                packets: 0,
-                bytes: 0,
-                first_seen_ns: ts_ns,
-                last_seen_ns: ts_ns,
-                process: None,
-                sni: None,
-                ja4: None,
-                pqc_status: None,
-                rtt_ns: None,
-                retransmissions: 0,
-                duplicate_acks: 0,
-                out_of_order: 0,
-            });
+            let flow = self
+                .tracked_flows
+                .get_or_insert_with(session_key, || TrackedFlow {
+                    client_ip: init_c_ip,
+                    client_port: init_c_port,
+                    server_ip: init_s_ip,
+                    server_port: init_s_port,
+                    proto: proto_label.to_string(),
+                    packets: 0,
+                    bytes: 0,
+                    first_seen_ns: ts_ns,
+                    last_seen_ns: ts_ns,
+                    process: None,
+                    sni: None,
+                    ja4: None,
+                    pqc_status: None,
+                    rtt_ns: None,
+                    retransmissions: 0,
+                    duplicate_acks: 0,
+                    out_of_order: 0,
+                });
 
             flow.packets = flow.packets.saturating_add(1);
-            flow.bytes = flow.bytes.saturating_add(u64::from(analysis.decoded.raw_len));
+            flow.bytes = flow
+                .bytes
+                .saturating_add(u64::from(analysis.decoded.raw_len));
             if ts_ns < flow.first_seen_ns {
                 flow.first_seen_ns = ts_ns;
             }
@@ -333,7 +343,11 @@ impl CorrelationHub {
 
     pub fn top_flows(&self, limit: usize) -> Vec<TrackedFlow> {
         let mut flows: Vec<TrackedFlow> = self.tracked_flows.values().cloned().collect();
-        flows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| b.packets.cmp(&a.packets)));
+        flows.sort_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| b.packets.cmp(&a.packets))
+        });
         flows.truncate(limit);
         flows
     }
@@ -367,15 +381,14 @@ impl CorrelationHub {
                     .or_else(|| {
                         attributor
                             .resolve(AttrL4Proto::Tcp, fk.src_ip, fk.src_port)
-                            .or_else(|| attributor.resolve(AttrL4Proto::Udp, fk.src_ip, fk.src_port))
+                            .or_else(|| {
+                                attributor.resolve(AttrL4Proto::Udp, fk.src_ip, fk.src_port)
+                            })
                     })
             })
             .or_else(|| self.process_by_endpoint.get(&ep_key).cloned());
 
-        let beacon = c
-            .beacon_eval
-            .as_ref()
-            .or_else(|| self.beacons.get(&ep_key));
+        let beacon = c.beacon_eval.as_ref().or_else(|| self.beacons.get(&ep_key));
 
         let mut sb = IncidentStoryboard {
             alert_id: active.alert_id,

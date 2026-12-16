@@ -5,8 +5,7 @@ use crate::decode::http::{
 use crate::decode::pqc::{PqcAuditor, TlsFlowAudit};
 use crate::decode::tcp_reassembly::{FlowKey, ReassemblerConfig, TcpHealthEvents, TcpReassembler};
 use crate::decode::tls::{
-    parse_tls_handshake_from_stream, ClientHelloInfo, ServerHelloInfo, TlsHandshake,
-    TlsStreamParse,
+    parse_tls_handshake_from_stream, ClientHelloInfo, ServerHelloInfo, TlsHandshake, TlsStreamParse,
 };
 use crate::decode::{DecodedPacket, NetworkInfo, TransportInfo};
 
@@ -59,12 +58,8 @@ impl ProtocolAnalyzer {
         let mut tcp_health = TcpHealthEvents::default();
         let mut app_events = Vec::new();
 
-        if let (
-            Some(NetworkInfo::Ip {
-                src_ip, dst_ip, ..
-            }),
-            Some(transport),
-        ) = (&decoded.network, &decoded.transport)
+        if let (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(transport)) =
+            (&decoded.network, &decoded.transport)
         {
             match transport {
                 TransportInfo::Udp(udp) => {
@@ -104,12 +99,7 @@ impl ProtocolAnalyzer {
         }
     }
 
-    fn drain_tcp_stream(
-        &mut self,
-        flow: FlowKey,
-        ts_ns: i64,
-        app_events: &mut Vec<AppEvent>,
-    ) {
+    fn drain_tcp_stream(&mut self, flow: FlowKey, ts_ns: i64, app_events: &mut Vec<AppEvent>) {
         // Bound iterations per packet so malformed streams cannot spin.
         for _ in 0..8 {
             let Some(buf) = self.reassembler.stream_buffer(&flow) else {

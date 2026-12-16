@@ -199,11 +199,8 @@ impl TcpReassembler {
     }
 
     fn compact_lru_queue(&mut self) {
-        let mut entries: Vec<(u64, FlowKey)> = self
-            .flows
-            .iter()
-            .map(|(k, v)| (v.gen, *k))
-            .collect();
+        let mut entries: Vec<(u64, FlowKey)> =
+            self.flows.iter().map(|(k, v)| (v.gen, *k)).collect();
         entries.sort_unstable_by_key(|(gen, _)| *gen);
         self.lru_queue.clear();
         for (gen, key) in entries {
@@ -262,9 +259,7 @@ impl TcpReassembler {
         if tcp.flags.syn {
             let should_reset = match state.next_seq {
                 None => true,
-                Some(expected) => {
-                    state.fin_or_rst_seen || expected != tcp.seq.wrapping_add(1)
-                }
+                Some(expected) => state.fin_or_rst_seen || expected != tcp.seq.wrapping_add(1),
             };
             if should_reset {
                 state.reset_for_new_syn(tcp.seq, ts_ns, gen);
@@ -278,11 +273,7 @@ impl TcpReassembler {
         }
 
         // Duplicate ACK tracking on pure ACKs
-        if tcp.flags.ack
-            && !tcp.flags.syn
-            && !tcp.flags.fin
-            && !tcp.flags.rst
-            && payload.is_empty()
+        if tcp.flags.ack && !tcp.flags.syn && !tcp.flags.fin && !tcp.flags.rst && payload.is_empty()
         {
             if state.last_ack == Some(tcp.ack_num) && state.last_window == Some(tcp.window) {
                 state.duplicate_acks = state.duplicate_acks.saturating_add(1);

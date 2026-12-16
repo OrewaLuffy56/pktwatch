@@ -1,10 +1,17 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pcap_file::pcap::{PcapHeader, PcapPacket, PcapWriter};
+use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
+use pcap_file::pcapng::blocks::interface_description::{
+    InterfaceDescriptionBlock, InterfaceDescriptionOption,
+};
+use pcap_file::pcapng::{Block, PcapNgWriter};
 use pcap_file::DataLink;
 
 use crate::capture::ring_buffer::RingBuffer;
@@ -92,8 +99,7 @@ impl EvidenceSlicer {
     ) -> Vec<CompletedSlice> {
         let mut completed = Vec::new();
         while self.pending.len() >= self.max_pending {
-            if let Some(oldest) = self.pending.first() {
-                let _ = oldest;
+            if !self.pending.is_empty() {
                 let removed = self.pending.remove(0);
                 if let Some(done) = Self::write_slice(&self.evidence_dir, removed) {
                     completed.push(done);
@@ -154,6 +160,18 @@ impl EvidenceSlicer {
         completed
     }
 
+    /// Immediately exports an arbitrary slice of packets (sorted by `(timestamp_ns, index)`)
+    /// without waiting for a post-trigger window. Uses `.pcap` for uniform link types and
+    /// `.pcapng` with per-link-type IDBs when heterogeneous link types are present.
+    pub fn export_packets_slice(
+        evidence_dir: &Path,
+        export_id: u64,
+        label: &str,
+        packets: &[RawPacket],
+    ) -> Option<CompletedSlice> {
+        Self::write_packets_slice(evidence_dir, "export", export_id, label, packets)
+    }
+
     fn sanitize_rule_id(rule_id: &str) -> String {
         rule_id
             .chars()
@@ -178,15 +196,89 @@ impl EvidenceSlicer {
     }
 
     fn write_slice(evidence_dir: &Path, slice: PendingSlice) -> Option<CompletedSlice> {
+        Self::write_packets_slice(
+            evidence_dir,
+            "alert",
+            slice.alert_id,
+            &slice.rule_id,
+            &slice.packets,
+        )
+    }
+
+    fn write_packets_slice(
+        evidence_dir: &Path,
+        prefix: &str,
+        slice_id: u64,
+        rule_or_label: &str,
+        packets: &[RawPacket],
+    ) -> Option<CompletedSlice> {
         if fs::create_dir_all(evidence_dir).is_err() {
             return None;
         }
-        let safe_rule = Self::sanitize_rule_id(&slice.rule_id);
-        let filename = format!("alert_{:04}_{safe_rule}.pcap", slice.alert_id);
+        let safe_label = Self::sanitize_rule_id(rule_or_label);
+
+        let mut sorted: Vec<&RawPacket> = packets.iter().collect();
+        sorted.sort_by_key(|p| (p.timestamp_ns, p.index));
+
+        let distinct_link_types: HashSet<LinkType> = sorted.iter().map(|p| p.link_type).collect();
+        let heterogeneous = distinct_link_types.len() > 1;
+
+        if heterogeneous {
+            let filename = format!("{prefix}_{slice_id:04}_{safe_label}.pcapng");
+            let path = evidence_dir.join(filename);
+            let file = File::create(&path).ok()?;
+            let mut writer = PcapNgWriter::new(file).ok()?;
+
+            let mut iface_map: HashMap<(LinkType, Option<String>), u32> = HashMap::new();
+            let mut next_iface_id: u32 = 0;
+
+            for pkt in &sorted {
+                let key = (pkt.link_type, pkt.interface.clone());
+                if let Entry::Vacant(vacant) = iface_map.entry(key) {
+                    let mut opts = vec![InterfaceDescriptionOption::IfTsResol(9)];
+                    if let Some(name) = &pkt.interface {
+                        opts.push(InterfaceDescriptionOption::IfName(Cow::Borrowed(name)));
+                    }
+                    let idb = InterfaceDescriptionBlock {
+                        linktype: Self::link_type_to_datalink(pkt.link_type),
+                        snaplen: 65535,
+                        options: opts,
+                    };
+                    writer.write_block(&Block::InterfaceDescription(idb)).ok()?;
+                    vacant.insert(next_iface_id);
+                    next_iface_id = next_iface_id.saturating_add(1);
+                }
+            }
+
+            let mut written = 0usize;
+            for pkt in &sorted {
+                let key = (pkt.link_type, pkt.interface.clone());
+                let iface_id = *iface_map.get(&key)?;
+                let ts_nonneg = pkt.timestamp_ns.max(0) as u64;
+                let epb = EnhancedPacketBlock {
+                    interface_id: iface_id,
+                    timestamp: Duration::from_nanos(ts_nonneg),
+                    original_len: pkt.orig_len,
+                    data: Cow::Borrowed(pkt.data.as_slice()),
+                    options: Vec::new(),
+                };
+                if writer.write_block(&Block::EnhancedPacket(epb)).is_ok() {
+                    written = written.saturating_add(1);
+                }
+            }
+
+            return Some(CompletedSlice {
+                alert_id: slice_id,
+                rule_id: rule_or_label.to_string(),
+                path,
+                packet_count: written,
+            });
+        }
+
+        let filename = format!("{prefix}_{slice_id:04}_{safe_label}.pcap");
         let path = evidence_dir.join(filename);
 
-        let primary_lt = slice
-            .packets
+        let primary_lt = sorted
             .first()
             .map(|p| p.link_type)
             .unwrap_or(LinkType::Ethernet);
@@ -199,10 +291,7 @@ impl EvidenceSlicer {
         let mut writer = PcapWriter::with_header(file, header).ok()?;
         let mut written = 0usize;
 
-        for pkt in &slice.packets {
-            if pkt.link_type != primary_lt {
-                continue;
-            }
+        for pkt in &sorted {
             let ts_nonneg = pkt.timestamp_ns.max(0) as u64;
             let secs = ts_nonneg / 1_000_000_000;
             let nanos = (ts_nonneg % 1_000_000_000) as u32;
@@ -213,8 +302,8 @@ impl EvidenceSlicer {
         }
 
         Some(CompletedSlice {
-            alert_id: slice.alert_id,
-            rule_id: slice.rule_id,
+            alert_id: slice_id,
+            rule_id: rule_or_label.to_string(),
             path,
             packet_count: written,
         })

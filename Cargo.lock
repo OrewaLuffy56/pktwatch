@@ -1572,7 +1572,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pktwatch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1591,6 +1591,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

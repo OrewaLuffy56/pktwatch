@@ -160,11 +160,13 @@ fn parse_dns_name(msg: &[u8], start_offset: usize) -> Result<(String, usize), De
                     .ok_or(DecodeError::MalformedHeader(
                         "DNS label length overflow".to_string(),
                     ))?;
-            let label_bytes = msg.get(label_start..label_end).ok_or(DecodeError::Truncated {
-                layer: "DNS label",
-                needed: label_end,
-                actual: msg.len(),
-            })?;
+            let label_bytes = msg
+                .get(label_start..label_end)
+                .ok_or(DecodeError::Truncated {
+                    layer: "DNS label",
+                    needed: label_end,
+                    actual: msg.len(),
+                })?;
             total_len = total_len.saturating_add(label_len).saturating_add(1);
             if total_len > MAX_DNS_NAME_LEN {
                 return Err(DecodeError::MalformedHeader(
@@ -234,12 +236,16 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
         let rdata_start = next_off.saturating_add(10);
         let rdata_end = rdata_start
             .checked_add(rdlength)
-            .ok_or(DecodeError::MalformedHeader("DNS rdlength overflow".to_string()))?;
-        let rdata_slice = data.get(rdata_start..rdata_end).ok_or(DecodeError::Truncated {
-            layer: "DNS rdata",
-            needed: rdata_end,
-            actual: data.len(),
-        })?;
+            .ok_or(DecodeError::MalformedHeader(
+                "DNS rdlength overflow".to_string(),
+            ))?;
+        let rdata_slice = data
+            .get(rdata_start..rdata_end)
+            .ok_or(DecodeError::Truncated {
+                layer: "DNS rdata",
+                needed: rdata_end,
+                actual: data.len(),
+            })?;
 
         let rtype = DnsRecordType::from_u16(rtype_raw);
         let rdata = match rtype {
@@ -265,11 +271,12 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
                 let mut strings = Vec::new();
                 let mut pos = 0usize;
                 while pos < rdata_slice.len() {
-                    let slen = usize::from(*rdata_slice.get(pos).ok_or(DecodeError::Truncated {
-                        layer: "DNS TXT",
-                        needed: pos.saturating_add(1),
-                        actual: rdata_slice.len(),
-                    })?);
+                    let slen =
+                        usize::from(*rdata_slice.get(pos).ok_or(DecodeError::Truncated {
+                            layer: "DNS TXT",
+                            needed: pos.saturating_add(1),
+                            actual: rdata_slice.len(),
+                        })?);
                     let s_start = pos.saturating_add(1);
                     let s_end = s_start.saturating_add(slen);
                     let txt_bytes =

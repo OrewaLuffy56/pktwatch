@@ -10,10 +10,11 @@ use pcap_file::DataLink;
 
 use super::{CaptureError, LinkType, PacketSource, RawPacket};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct InterfaceMeta {
     link_type: LinkType,
     ts_resol_ns: i64,
+    interface_name: Option<String>,
 }
 
 enum ReaderBackend<R: Read> {
@@ -65,8 +66,8 @@ impl<R: Read + Seek + Send> OfflinePcapSource<R> {
             | [0xa1, 0xb2, 0xc3, 0xd4]
             | [0x4d, 0x3c, 0xb2, 0xa1]
             | [0xa1, 0xb2, 0x3c, 0x4d] => {
-                let pcap_reader = PcapReader::new(reader)
-                    .map_err(|e| CaptureError::PcapFormat(e.to_string()))?;
+                let pcap_reader =
+                    PcapReader::new(reader).map_err(|e| CaptureError::PcapFormat(e.to_string()))?;
                 let primary_link_type = datalink_to_link_type(pcap_reader.header().datalink);
                 Ok(Self {
                     backend: ReaderBackend::Pcap(pcap_reader),
@@ -118,6 +119,18 @@ fn parse_ts_resol_ns(options: &[InterfaceDescriptionOption<'_>]) -> i64 {
     1_000 // Default 10^-6s = 1,000 ns
 }
 
+fn parse_idb_interface_name(options: &[InterfaceDescriptionOption<'_>]) -> Option<String> {
+    for opt in options {
+        if let InterfaceDescriptionOption::IfName(name) = opt {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 impl<R: Read + Send> PacketSource for OfflinePcapSource<R> {
     fn link_type(&self) -> LinkType {
         self.primary_link_type
@@ -136,6 +149,7 @@ impl<R: Read + Send> PacketSource for OfflinePcapSource<R> {
                         link_type: self.primary_link_type,
                         orig_len: pkt.orig_len,
                         data: pkt.data.into_owned(),
+                        interface: None,
                     }))
                 }
                 Some(Err(e)) => Err(CaptureError::PcapFormat(e.to_string())),
@@ -147,12 +161,14 @@ impl<R: Read + Send> PacketSource for OfflinePcapSource<R> {
                         Block::InterfaceDescription(idb) => {
                             let lt = datalink_to_link_type(idb.linktype);
                             let ts_resol_ns = parse_ts_resol_ns(&idb.options);
+                            let interface_name = parse_idb_interface_name(&idb.options);
                             if interfaces.is_empty() {
                                 self.primary_link_type = lt;
                             }
                             interfaces.push(InterfaceMeta {
                                 link_type: lt,
                                 ts_resol_ns,
+                                interface_name,
                             });
                         }
                         Block::EnhancedPacket(epb) => {
@@ -160,13 +176,14 @@ impl<R: Read + Send> PacketSource for OfflinePcapSource<R> {
                             self.packet_index = self.packet_index.saturating_add(1);
                             let meta = interfaces
                                 .get(epb.interface_id as usize)
-                                .copied()
+                                .cloned()
                                 .unwrap_or(InterfaceMeta {
                                     link_type: self.primary_link_type,
                                     ts_resol_ns: 1_000,
+                                    interface_name: None,
                                 });
-                            let raw_ts = i64::try_from(epb.timestamp.as_nanos())
-                                .unwrap_or(i64::MAX);
+                            let raw_ts =
+                                i64::try_from(epb.timestamp.as_nanos()).unwrap_or(i64::MAX);
                             let _ = meta.ts_resol_ns;
                             return Ok(Some(RawPacket {
                                 index: idx,
@@ -174,21 +191,23 @@ impl<R: Read + Send> PacketSource for OfflinePcapSource<R> {
                                 link_type: meta.link_type,
                                 orig_len: epb.original_len,
                                 data: epb.data.into_owned(),
+                                interface: meta.interface_name,
                             }));
                         }
                         Block::SimplePacket(spb) => {
                             let idx = self.packet_index;
                             self.packet_index = self.packet_index.saturating_add(1);
-                            let lt = interfaces
+                            let (lt, iface_name) = interfaces
                                 .first()
-                                .map(|m| m.link_type)
-                                .unwrap_or(self.primary_link_type);
+                                .map(|m| (m.link_type, m.interface_name.clone()))
+                                .unwrap_or((self.primary_link_type, None));
                             return Ok(Some(RawPacket {
                                 index: idx,
                                 timestamp_ns: 0,
                                 link_type: lt,
                                 orig_len: spb.original_len,
                                 data: spb.data.into_owned(),
+                                interface: iface_name,
                             }));
                         }
                         _ => continue,

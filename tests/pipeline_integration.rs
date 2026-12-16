@@ -27,9 +27,7 @@ use pktwatch::config::{Config, DisplayFilter, Severity};
 use pktwatch::decode::analyzer::AppEvent;
 use pktwatch::decode::dns::{parse_dns_message, DnsRdata};
 use pktwatch::decode::http::{AuthScheme, HttpKind};
-use pktwatch::decode::pqc::{
-    PqcAuditStatus, GROUP_X25519_KYBER768_DRAFT00, GROUP_X25519_MLKEM768,
-};
+use pktwatch::decode::pqc::{PqcAuditStatus, GROUP_X25519_KYBER768_DRAFT00, GROUP_X25519_MLKEM768};
 use pktwatch::decode::tcp_reassembly::{FlowKey, ReassemblerConfig, TcpReassembler};
 use pktwatch::decode::tls::HELLO_RETRY_REQUEST_RANDOM;
 use pktwatch::decode::{dissect_packet, L4Proto, NetworkInfo, TcpFlags, TcpMeta, TransportInfo};
@@ -59,6 +57,7 @@ fn ring_buffer_evicts_by_age_and_bytes() {
             link_type: LinkType::Ethernet,
             orig_len: 100,
             data: vec![0xAA; 100],
+            interface: None,
         }));
     }
     // newest = 20s, max_age = 10s -> keeps ts in [10s, 15s, 20s] = 3 packets
@@ -74,6 +73,7 @@ fn ring_buffer_evicts_by_age_and_bytes() {
             link_type: LinkType::Ethernet,
             orig_len: 100,
             data: vec![0xBB; 100],
+            interface: None,
         }));
     }
     assert_eq!(rb_bytes.len(), 2);
@@ -86,6 +86,7 @@ fn ring_buffer_evicts_by_age_and_bytes() {
         link_type: LinkType::Ethernet,
         orig_len: 300,
         data: vec![0xCC; 300],
+        interface: None,
     }));
     assert_eq!(rb_bytes.len(), 2);
     assert_eq!(rb_bytes.current_bytes(), 200);
@@ -119,6 +120,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::Ethernet,
         orig_len: eth_vlan.len() as u32,
         data: eth_vlan,
+        interface: None,
     })
     .expect("vlan frame should decode");
     assert_eq!(dec_vlan.vlan_ids, vec![42]);
@@ -136,6 +138,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::LinuxSll,
         orig_len: sll.len() as u32,
         data: sll,
+        interface: None,
     })
     .expect("sll frame should decode");
     assert_eq!(dec_sll.src_mac, Some(src_mac));
@@ -157,6 +160,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::LinuxSll2,
         orig_len: sll2.len() as u32,
         data: sll2,
+        interface: None,
     })
     .expect("sll2 frame should decode");
     assert!(matches!(
@@ -171,6 +175,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::RawIp,
         orig_len: ipv4_tcp.len() as u32,
         data: ipv4_tcp.clone(),
+        interface: None,
     })
     .expect("raw ip frame should decode");
     assert!(matches!(
@@ -190,6 +195,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::Ethernet,
         orig_len: eth_arp.len() as u32,
         data: eth_arp.clone(),
+        interface: None,
     })
     .expect("arp should decode");
     assert!(matches!(
@@ -213,6 +219,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
                 link_type: lt,
                 orig_len: cut as u32,
                 data: truncated,
+                interface: None,
             });
         }
     }
@@ -224,6 +231,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
             link_type: LinkType::Ethernet,
             orig_len: cut as u32,
             data: eth_arp[..cut].to_vec(),
+            interface: None,
         });
     }
 }
@@ -249,6 +257,7 @@ impl PacketSource for BurstPacketSource {
             link_type: LinkType::Ethernet,
             orig_len: self.sample.len() as u32,
             data: self.sample.clone(),
+            interface: None,
         }))
     }
 }
@@ -271,7 +280,10 @@ fn pipeline_offline_replay_and_backpressure_dropped_counter() {
     write_pcap_file(
         &pcap_path,
         DataLink::ETHERNET,
-        &[(1_000_000_000, frame.clone()), (2_000_000_000, frame.clone())],
+        &[
+            (1_000_000_000, frame.clone()),
+            (2_000_000_000, frame.clone()),
+        ],
     );
 
     let report = replay_pcap_summary(&pcap_path).expect("replay summary");
@@ -342,7 +354,8 @@ fn pcapng_reader_and_ring_snapshot_window() {
             .expect("write epb");
     }
 
-    let mut source = OfflinePcapSource::from_seekable_reader(Cursor::new(ng_bytes)).expect("pcapng");
+    let mut source =
+        OfflinePcapSource::from_seekable_reader(Cursor::new(ng_bytes)).expect("pcapng");
     let pkt = source
         .next_packet()
         .expect("next")
@@ -772,13 +785,23 @@ fn m2_tcp_ooo_retrans_dupack_dns_http_and_malformed_safety() {
         [1; 6],
         [2; 6],
         0x0800,
-        &build_ipv4_packet(client_ip, Ipv4Addr::new(8, 8, 8, 8), 17, &build_udp_datagram(40001, 53, &dns_q)),
+        &build_ipv4_packet(
+            client_ip,
+            Ipv4Addr::new(8, 8, 8, 8),
+            17,
+            &build_udp_datagram(40001, 53, &dns_q),
+        ),
     );
     let udp_r = build_ethernet_frame(
         [2; 6],
         [1; 6],
         0x0800,
-        &build_ipv4_packet(Ipv4Addr::new(8, 8, 8, 8), client_ip, 17, &build_udp_datagram(53, 40001, &dns_r)),
+        &build_ipv4_packet(
+            Ipv4Addr::new(8, 8, 8, 8),
+            client_ip,
+            17,
+            &build_udp_datagram(53, 40001, &dns_r),
+        ),
     );
 
     let dir = TempDir::new().expect("tempdir");
@@ -1029,13 +1052,20 @@ fn m3_20_port_syn_scan_deduplicated_and_writes_evidence_pcap() {
         .iter()
         .filter(|a| a.rule_id == "PORT_SCAN")
         .collect();
-    assert_eq!(scan_alerts.len(), 1, "expected 1 deduplicated PORT_SCAN alert");
+    assert_eq!(
+        scan_alerts.len(),
+        1,
+        "expected 1 deduplicated PORT_SCAN alert"
+    );
     let alert = scan_alerts[0];
     // Port 15 triggers hit_count=1; ports 16..=20 deduplicate -> hit_count=6
     assert_eq!(alert.hit_count, 6);
     assert_eq!(alert.severity, Severity::Warn);
 
-    let ev_path = alert.evidence_pcap.as_ref().expect("evidence path attached");
+    let ev_path = alert
+        .evidence_pcap
+        .as_ref()
+        .expect("evidence path attached");
     assert!(Path::new(ev_path).exists());
     let ev_meta = std::fs::metadata(ev_path).expect("evidence metadata");
     assert!(ev_meta.len() > 24, "evidence pcap must be non-empty");
@@ -1193,7 +1223,8 @@ fn m3_12_periodic_https_beacons_storyboard_with_dns_tls_ja4_pqc_evidence() {
         10_500_000_000,
         9_900_000_000,
     ];
-    let app_payload_lens: [usize; 12] = [238, 241, 240, 239, 242, 240, 237, 243, 240, 241, 239, 240];
+    let app_payload_lens: [usize; 12] =
+        [238, 241, 240, 239, 242, 240, 237, 243, 240, 241, 239, 240];
 
     let ch = build_tls_client_hello_record(&ClientHelloSpec {
         record_version: 0x0301,
@@ -1412,7 +1443,12 @@ fn m3_all_other_rules_filters_config_sqlite_batching_and_cli() {
     );
     frames.push((
         ts,
-        build_ethernet_frame([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01], [2; 6], 0x0800, &xmas_ip),
+        build_ethernet_frame(
+            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01],
+            [2; 6],
+            0x0800,
+            &xmas_ip,
+        ),
     ));
 
     // Null scan (flags = 0)
@@ -1442,7 +1478,12 @@ fn m3_all_other_rules_filters_config_sqlite_batching_and_cli() {
             [0, 1, 2, 3, 4, 5],
             [2; 6],
             0x0800,
-            &build_ipv4_packet(attacker, dns_srv, 17, &build_udp_datagram(45001, 53, &dns_q)),
+            &build_ipv4_packet(
+                attacker,
+                dns_srv,
+                17,
+                &build_udp_datagram(45001, 53, &dns_q),
+            ),
         ),
     ));
 
@@ -1790,8 +1831,14 @@ struct MockLiveAttributor {
 }
 
 impl ProcessAttributor for MockLiveAttributor {
-    fn resolve(&self, proto: AttrL4Proto, local_ip: IpAddr, local_port: u16) -> Option<ProcessInfo> {
-        if proto == AttrL4Proto::Tcp && local_ip == self.target_ip && local_port == self.target_port {
+    fn resolve(
+        &self,
+        proto: AttrL4Proto,
+        local_ip: IpAddr,
+        local_port: u16,
+    ) -> Option<ProcessInfo> {
+        if proto == AttrL4Proto::Tcp && local_ip == self.target_ip && local_port == self.target_port
+        {
             Some(ProcessInfo {
                 pid: 4182,
                 uid: 1000,
@@ -1812,7 +1859,8 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
     let client_ip = Ipv4Addr::new(10, 0, 2, 15);
     let server_ip = Ipv4Addr::new(93, 184, 216, 34);
 
-    let http_req = b"GET /secret HTTP/1.1\r\nHost: api.internal\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n";
+    let http_req =
+        b"GET /secret HTTP/1.1\r\nHost: api.internal\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n";
     let ch = build_tls_client_hello_record(&ClientHelloSpec {
         record_version: 0x0301,
         legacy_version: 0x0303,
@@ -2000,7 +2048,10 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
         .iter()
         .find(|a| a.rule_id == "CLEARTEXT_CRED")
         .expect("CLEARTEXT_CRED alert");
-    let proc = cred_alert.process.as_ref().expect("storyboard process attached");
+    let proc = cred_alert
+        .process
+        .as_ref()
+        .expect("storyboard process attached");
     assert_eq!(proc.pid, 4182);
     assert_eq!(proc.comm, "python3");
     assert!(cred_alert.summary_line.contains("PID 4182 (python3)"));
@@ -2036,7 +2087,8 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
     for tab in Tab::ALL {
         app.active_tab = tab;
         let mut term = Terminal::new(TestBackend::new(160, 45)).expect("term");
-        term.draw(|f| render(f, &app)).expect("render live snapshot");
+        term.draw(|f| render(f, &app))
+            .expect("render live snapshot");
     }
 
     // 2. Offline replay uses NoopAttributor -> process MUST stay None
@@ -2054,4 +2106,262 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
         .find(|a| a.rule_id == "CLEARTEXT_CRED")
         .expect("replay cred alert");
     assert!(replay_cred.process.is_none());
+}
+
+struct VecPacketSource {
+    link_type: LinkType,
+    packets: std::collections::VecDeque<RawPacket>,
+}
+
+impl PacketSource for VecPacketSource {
+    fn link_type(&self) -> LinkType {
+        self.link_type
+    }
+
+    fn next_packet(&mut self) -> Result<Option<RawPacket>, pktwatch::capture::CaptureError> {
+        Ok(self.packets.pop_front())
+    }
+}
+
+#[test]
+fn phase1_multi_interface_merge_monotonic_index_and_mixed_linktype_pcapng_slice() {
+    use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionOption;
+    use pktwatch::capture::MergedPacketSource;
+    use pktwatch::config::SlicerConfig;
+    use pktwatch::incident::slicer::EvidenceSlicer;
+
+    let client_ip = Ipv4Addr::new(10, 8, 0, 2);
+    let server_ip = Ipv4Addr::new(10, 8, 0, 1);
+
+    let eth_ip = build_ipv4_packet(
+        client_ip,
+        server_ip,
+        6,
+        &build_tcp_segment(
+            TcpOpts {
+                src_port: 40001,
+                dst_port: 80,
+                seq: 1,
+                ack: 0,
+                flags: 0x18,
+                window: 65535,
+            },
+            b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        ),
+    );
+    let eth_frame = build_ethernet_frame([1; 6], [2; 6], 0x0800, &eth_ip);
+
+    let raw_ip_pkt = build_ipv4_packet(
+        server_ip,
+        client_ip,
+        6,
+        &build_tcp_segment(
+            TcpOpts {
+                src_port: 80,
+                dst_port: 40001,
+                seq: 1,
+                ack: 33,
+                flags: 0x18,
+                window: 65535,
+            },
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ),
+    );
+
+    // Both sources start at local index=0 with timestamps within the 25ms merge window
+    // so cross-thread scheduling is deterministic while verifying merged timestamp order.
+    let src_wlan = Box::new(VecPacketSource {
+        link_type: LinkType::Ethernet,
+        packets: vec![
+            RawPacket {
+                index: 0,
+                timestamp_ns: 1_000_000_000,
+                link_type: LinkType::Ethernet,
+                orig_len: eth_frame.len() as u32,
+                data: eth_frame.clone(),
+                interface: Some("wlan0".to_string()),
+            },
+            RawPacket {
+                index: 1,
+                timestamp_ns: 1_010_000_000,
+                link_type: LinkType::Ethernet,
+                orig_len: eth_frame.len() as u32,
+                data: eth_frame.clone(),
+                interface: Some("wlan0".to_string()),
+            },
+        ]
+        .into(),
+    });
+    let src_vpn = Box::new(VecPacketSource {
+        link_type: LinkType::RawIp,
+        packets: vec![
+            RawPacket {
+                index: 0,
+                timestamp_ns: 1_005_000_000,
+                link_type: LinkType::RawIp,
+                orig_len: raw_ip_pkt.len() as u32,
+                data: raw_ip_pkt.clone(),
+                interface: Some("tailscale0".to_string()),
+            },
+            RawPacket {
+                index: 1,
+                timestamp_ns: 1_020_000_000,
+                link_type: LinkType::RawIp,
+                orig_len: raw_ip_pkt.len() as u32,
+                data: raw_ip_pkt.clone(),
+                interface: Some("tailscale0".to_string()),
+            },
+        ]
+        .into(),
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut merged =
+        MergedPacketSource::new(vec![src_wlan, src_vpn], stop, BackpressurePolicy::Block);
+
+    let mut collected = Vec::new();
+    while let Some(pkt) = merged.next_packet().expect("merged next") {
+        collected.push(pkt);
+    }
+    assert_eq!(collected.len(), 4);
+    for (expected_idx, pkt) in collected.iter().enumerate() {
+        assert_eq!(
+            pkt.index, expected_idx as u64,
+            "global index must be monotonic"
+        );
+    }
+    let ts_list: Vec<i64> = collected.iter().map(|p| p.timestamp_ns).collect();
+    assert_eq!(
+        ts_list,
+        vec![1_000_000_000, 1_005_000_000, 1_010_000_000, 1_020_000_000]
+    );
+
+    // Trigger EvidenceSlicer across mixed link types -> must automatically emit `.pcapng`
+    let dir = TempDir::new().expect("tempdir");
+    let mut ring = RingBuffer::default();
+    for pkt in &collected {
+        ring.push(pkt.clone());
+    }
+    let mut slicer = EvidenceSlicer::new(dir.path().to_path_buf(), &SlicerConfig::default());
+    let evicted = slicer.trigger(
+        7,
+        "MULTI_IFACE_TEST",
+        IpAddr::V4(client_ip),
+        IpAddr::V4(server_ip),
+        1_500_000_000,
+        &ring,
+    );
+    assert!(evicted.is_empty());
+    let done = slicer.flush_all();
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        done[0].path.extension().and_then(|e| e.to_str()),
+        Some("pcapng"),
+        "mixed link types must produce .pcapng"
+    );
+    assert_eq!(done[0].packet_count, 4);
+
+    // Verify PCAPNG IDB IfName & LinkType round-trip through OfflinePcapSource
+    let mut reader = OfflinePcapSource::from_path(&done[0].path).expect("open pcapng slice");
+    let mut roundtrip = Vec::new();
+    while let Some(pkt) = reader.next_packet().expect("read pcapng slice") {
+        roundtrip.push(pkt);
+    }
+    assert_eq!(roundtrip.len(), 4);
+    assert_eq!(roundtrip[0].link_type, LinkType::Ethernet);
+    assert_eq!(roundtrip[0].interface.as_deref(), Some("wlan0"));
+    assert_eq!(roundtrip[1].link_type, LinkType::RawIp);
+    assert_eq!(roundtrip[1].interface.as_deref(), Some("tailscale0"));
+
+    // Verify immediate export_packets_slice sorts out-of-order input and keeps single-link-type slices as `.pcap`
+    let uniform_slice = EvidenceSlicer::export_packets_slice(
+        dir.path(),
+        9,
+        "SINGLE_LT",
+        &[collected[2].clone(), collected[0].clone()],
+    )
+    .expect("single link type export");
+    assert_eq!(
+        uniform_slice.path.extension().and_then(|e| e.to_str()),
+        Some("pcap")
+    );
+    assert_eq!(uniform_slice.packet_count, 2);
+    let mut uniform_reader =
+        OfflinePcapSource::from_path(&uniform_slice.path).expect("open single link type pcap");
+    let u0 = uniform_reader.next_packet().expect("u0").expect("some");
+    let u1 = uniform_reader.next_packet().expect("u1").expect("some");
+    assert!(u0.timestamp_ns <= u1.timestamp_ns);
+
+    // Also verify IDB with explicit IfName in OfflinePcapSource
+    let mut idb_ng = Vec::new();
+    {
+        let mut w = PcapNgWriter::new(&mut idb_ng).expect("writer");
+        w.write_block(&Block::InterfaceDescription(InterfaceDescriptionBlock {
+            linktype: DataLink::ETHERNET,
+            snaplen: 65535,
+            options: vec![InterfaceDescriptionOption::IfName("en0".into())],
+        }))
+        .expect("idb");
+        w.write_block(&Block::EnhancedPacket(EnhancedPacketBlock {
+            interface_id: 0,
+            timestamp: Duration::from_secs(5),
+            original_len: eth_frame.len() as u32,
+            data: eth_frame.as_slice().into(),
+            options: vec![],
+        }))
+        .expect("epb");
+    }
+    let mut src_ng = OfflinePcapSource::from_seekable_reader(Cursor::new(idb_ng)).expect("src_ng");
+    let pkt_ng = src_ng.next_packet().expect("pkt").expect("some");
+    assert_eq!(pkt_ng.interface.as_deref(), Some("en0"));
+}
+
+#[test]
+fn phase1_cli_version_doctor_and_feature_gate() {
+    let bin = env!("CARGO_BIN_EXE_pktwatch");
+
+    // 1. `--version` prints 0.2.0
+    let ver_out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("version");
+    assert!(ver_out.status.success());
+    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
+    assert!(ver_stdout.contains("0.2.0"), "got version: {ver_stdout}");
+
+    // 2. `doctor` runs cleanly and checks dot + mmdb
+    let dir = TempDir::new().expect("tempdir");
+    let valid_mmdb = dir.path().join("test.mmdb");
+    std::fs::write(&valid_mmdb, b"mmdb-bytes").expect("write mmdb");
+    let doc_out = Command::new(bin)
+        .args(["doctor", "--mmdb", valid_mmdb.to_str().expect("utf8")])
+        .output()
+        .expect("doctor");
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_stdout.contains("pktwatch 0.2.0 doctor"));
+    assert!(doc_stdout.contains("graphviz-dot"));
+    assert!(doc_stdout.contains("test.mmdb"));
+
+    #[cfg(not(feature = "live-capture"))]
+    {
+        assert!(doc_stdout.contains("live-capture: compiled out (--no-default-features)"));
+
+        let auto_out = Command::new(bin).arg("--auto").output().expect("--auto");
+        assert!(
+            !auto_out.status.success(),
+            "--auto must error without live-capture"
+        );
+        let stderr = String::from_utf8_lossy(&auto_out.stderr);
+        assert!(stderr.contains("live-capture"));
+
+        let bare_out = Command::new(bin).output().expect("bare offline");
+        assert!(bare_out.status.success());
+        let bare_stdout = String::from_utf8_lossy(&bare_out.stdout);
+        assert!(bare_stdout.contains("--no-default-features"));
+    }
 }

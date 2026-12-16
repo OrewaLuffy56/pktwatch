@@ -70,9 +70,11 @@ impl IncidentStoryboard {
             parts.push(format!("{ver} ({})", tls_meta.join(" | ")));
         }
 
-        if let (Some(samples), Some(avg_b), Some(score)) =
-            (self.beacon_samples, self.beacon_avg_bytes, self.beacon_score)
-        {
+        if let (Some(samples), Some(avg_b), Some(score)) = (
+            self.beacon_samples,
+            self.beacon_avg_bytes,
+            self.beacon_score,
+        ) {
             parts.push(format!(
                 "{samples} periodic ~{avg_b:.0}B beacons (score {score:.2})"
             ));

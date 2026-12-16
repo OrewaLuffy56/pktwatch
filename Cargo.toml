@@ -1,6 +1,6 @@
 [package]
 name = "pktwatch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Memory-safe Rust packet analyzer, real-time alert engine, and RFC 10024 Post-Quantum TLS auditor"
 license = "MIT"
@@ -37,3 +37,6 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

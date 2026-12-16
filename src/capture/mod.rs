@@ -3,14 +3,18 @@ pub mod live;
 pub mod offline;
 pub mod ring_buffer;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use crossbeam_channel::{Sender, TrySendError};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 
 pub const PACKET_CHANNEL_CAPACITY: usize = 8192;
+pub const MERGE_REORDER_WINDOW_NS: i64 = 25_000_000;
+pub const MERGE_REORDER_MAX_PACKETS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinkType {
@@ -62,6 +66,7 @@ pub struct RawPacket {
     pub link_type: LinkType,
     pub orig_len: u32,
     pub data: Vec<u8>,
+    pub interface: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +80,12 @@ pub enum CaptureError {
     #[cfg(feature = "live-capture")]
     #[error("live capture error: {0}")]
     Live(#[from] pcap::Error),
+    #[error("Npcap runtime unavailable: {0}")]
+    NpcapUnavailable(String),
+    #[error("no suitable live capture interface found")]
+    NoInterfaceAvailable,
+    #[error("invalid interface specification: {0}")]
+    InvalidInterface(String),
     #[error("invalid timestamp overflow")]
     TimestampOverflow,
 }
@@ -82,6 +93,9 @@ pub enum CaptureError {
 pub trait PacketSource: Send {
     fn link_type(&self) -> LinkType;
     fn next_packet(&mut self) -> Result<Option<RawPacket>, CaptureError>;
+    fn take_dropped_packets(&mut self) -> u64 {
+        0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +134,173 @@ pub enum BackpressurePolicy {
     Block,
 }
 
+/// Merges multiple `PacketSource` readers through a bounded channel and bounded
+/// timestamp-reorder window, assigning globally monotonic `RawPacket.index` values.
+pub struct MergedPacketSource {
+    primary_link_type: LinkType,
+    rx: Option<Receiver<Result<RawPacket, CaptureError>>>,
+    reorder_buf: BTreeMap<(i64, u64), RawPacket>,
+    max_seen_ts_ns: Option<i64>,
+    arrival_seq: u64,
+    next_global_index: u64,
+    stop: Arc<AtomicBool>,
+    handles: Vec<JoinHandle<()>>,
+    channel_closed: bool,
+    dropped_packets: Arc<AtomicU64>,
+}
+
+impl MergedPacketSource {
+    pub fn new(
+        sources: Vec<Box<dyn PacketSource>>,
+        stop: Arc<AtomicBool>,
+        policy: BackpressurePolicy,
+    ) -> Self {
+        let primary_link_type = sources
+            .first()
+            .map(|s| s.link_type())
+            .unwrap_or(LinkType::Ethernet);
+        let (tx, rx) = bounded::<Result<RawPacket, CaptureError>>(PACKET_CHANNEL_CAPACITY);
+        let dropped_packets = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::with_capacity(sources.len());
+
+        for (idx, mut source) in sources.into_iter().enumerate() {
+            let tx_clone = tx.clone();
+            let stop_clone = Arc::clone(&stop);
+            let dropped_clone = Arc::clone(&dropped_packets);
+            let handle_res = thread::Builder::new()
+                .name(format!("pktwatch-iface-{idx}"))
+                .spawn(move || {
+                    while !stop_clone.load(Ordering::Relaxed) {
+                        match source.next_packet() {
+                            Ok(Some(pkt)) => match policy {
+                                BackpressurePolicy::DropAndCount => {
+                                    match tx_clone.try_send(Ok(pkt)) {
+                                        Ok(()) => {}
+                                        Err(TrySendError::Full(_)) => {
+                                            dropped_clone.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(TrySendError::Disconnected(_)) => break,
+                                    }
+                                }
+                                BackpressurePolicy::Block => {
+                                    if tx_clone.send(Ok(pkt)).is_err() {
+                                        break;
+                                    }
+                                }
+                            },
+                            Ok(None) => break,
+                            Err(err) => {
+                                let _ = tx_clone.send(Err(err));
+                                break;
+                            }
+                        }
+                    }
+                    let extra = source.take_dropped_packets();
+                    if extra > 0 {
+                        dropped_clone.fetch_add(extra, Ordering::Relaxed);
+                    }
+                });
+            if let Ok(h) = handle_res {
+                handles.push(h);
+            }
+        }
+        drop(tx);
+
+        Self {
+            primary_link_type,
+            rx: Some(rx),
+            reorder_buf: BTreeMap::new(),
+            max_seen_ts_ns: None,
+            arrival_seq: 0,
+            next_global_index: 0,
+            stop,
+            handles,
+            channel_closed: false,
+            dropped_packets,
+        }
+    }
+
+    fn pop_next_ordered(&mut self) -> Option<RawPacket> {
+        let (_, mut pkt) = self.reorder_buf.pop_first()?;
+        pkt.index = self.next_global_index;
+        self.next_global_index = self.next_global_index.saturating_add(1);
+        Some(pkt)
+    }
+}
+
+impl PacketSource for MergedPacketSource {
+    fn link_type(&self) -> LinkType {
+        self.primary_link_type
+    }
+
+    fn take_dropped_packets(&mut self) -> u64 {
+        self.dropped_packets.swap(0, Ordering::Relaxed)
+    }
+
+    fn next_packet(&mut self) -> Result<Option<RawPacket>, CaptureError> {
+        loop {
+            if self.reorder_buf.len() >= MERGE_REORDER_MAX_PACKETS {
+                if let Some(pkt) = self.pop_next_ordered() {
+                    return Ok(Some(pkt));
+                }
+            }
+
+            if let (Some((&(oldest_ts, _), _)), Some(max_ts)) =
+                (self.reorder_buf.first_key_value(), self.max_seen_ts_ns)
+            {
+                if max_ts.saturating_sub(oldest_ts) >= MERGE_REORDER_WINDOW_NS {
+                    if let Some(pkt) = self.pop_next_ordered() {
+                        return Ok(Some(pkt));
+                    }
+                }
+            }
+
+            if self.channel_closed || self.stop.load(Ordering::Relaxed) {
+                return Ok(self.pop_next_ordered());
+            }
+
+            let Some(rx) = &self.rx else {
+                self.channel_closed = true;
+                return Ok(self.pop_next_ordered());
+            };
+
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(Ok(pkt)) => {
+                    self.max_seen_ts_ns = Some(
+                        self.max_seen_ts_ns
+                            .map_or(pkt.timestamp_ns, |m| m.max(pkt.timestamp_ns)),
+                    );
+                    let seq = self.arrival_seq;
+                    self.arrival_seq = self.arrival_seq.saturating_add(1);
+                    self.reorder_buf.insert((pkt.timestamp_ns, seq), pkt);
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(pkt) = self.pop_next_ordered() {
+                        return Ok(Some(pkt));
+                    }
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.channel_closed = true;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MergedPacketSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.rx.take();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 pub fn spawn_capture_thread(
     mut source: Box<dyn PacketSource>,
     tx: Sender<RawPacket>,
@@ -130,33 +311,47 @@ pub fn spawn_capture_thread(
     thread::Builder::new()
         .name("pktwatch-capture".to_string())
         .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                match source.next_packet()? {
-                    Some(pkt) => {
-                        stats.captured_packets.fetch_add(1, Ordering::Relaxed);
-                        match policy {
-                            BackpressurePolicy::DropAndCount => match tx.try_send(pkt) {
-                                Ok(()) => {}
-                                Err(TrySendError::Full(_)) => {
-                                    stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(TrySendError::Disconnected(_)) => break,
-                            },
-                            BackpressurePolicy::Block => {
-                                if tx.send(pkt).is_err() {
-                                    break;
+            let result = (|| -> Result<(), CaptureError> {
+                while !stop.load(Ordering::Relaxed) {
+                    let pkt_opt = source.next_packet()?;
+                    let extra_drops = source.take_dropped_packets();
+                    if extra_drops > 0 {
+                        stats
+                            .dropped_packets
+                            .fetch_add(extra_drops, Ordering::Relaxed);
+                    }
+                    match pkt_opt {
+                        Some(pkt) => {
+                            stats.captured_packets.fetch_add(1, Ordering::Relaxed);
+                            match policy {
+                                BackpressurePolicy::DropAndCount => match tx.try_send(pkt) {
+                                    Ok(()) => {}
+                                    Err(TrySendError::Full(_)) => {
+                                        stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(TrySendError::Disconnected(_)) => break,
+                                },
+                                BackpressurePolicy::Block => {
+                                    if tx.send(pkt).is_err() {
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        None => break,
                     }
-                    None => break,
                 }
+                Ok(())
+            })();
+            let extra_drops = source.take_dropped_packets();
+            if extra_drops > 0 {
+                stats
+                    .dropped_packets
+                    .fetch_add(extra_drops, Ordering::Relaxed);
             }
-            Ok(())
+            result
         })
         .unwrap_or_else(|e| {
-            // Fallback in the unlikely event thread naming fails; return error via dummy thread join?
-            // Actually std::thread::spawn uses the same OS call, so propagate cleanly if Builder fails.
             let _ = e;
             thread::spawn(|| Ok(()))
         })

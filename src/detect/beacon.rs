@@ -78,12 +78,10 @@ impl BeaconTracker {
         }
         if let Some(d) = domain {
             let lower = d.to_ascii_lowercase();
-            if self
-                .config
-                .allowlist_domains
-                .iter()
-                .any(|a| lower == a.to_ascii_lowercase() || lower.ends_with(&format!(".{}", a.to_ascii_lowercase())))
-            {
+            if self.config.allowlist_domains.iter().any(|a| {
+                lower == a.to_ascii_lowercase()
+                    || lower.ends_with(&format!(".{}", a.to_ascii_lowercase()))
+            }) {
                 return true;
             }
         }

@@ -61,10 +61,7 @@ impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
         }
 
         self.lru.push_back((key.clone(), gen));
-        let entry = self
-            .entries
-            .entry(key)
-            .or_insert_with(|| (init(), gen));
+        let entry = self.entries.entry(key).or_insert_with(|| (init(), gen));
         entry.1 = gen;
         &mut entry.0
     }
@@ -216,10 +213,9 @@ impl RuleEngine {
             return *known_client == flow;
         }
         // Heuristic for mid-stream / UDP: well-known server ports on src indicate server->client response
-        let src_is_well_known = matches!(
-            flow.src_port,
-            21 | 22 | 53 | 80 | 123 | 443 | 8080 | 8443
-        ) && flow.dst_port >= 1024;
+        let src_is_well_known =
+            matches!(flow.src_port, 21 | 22 | 53 | 80 | 123 | 443 | 8080 | 8443)
+                && flow.dst_port >= 1024;
         if src_is_well_known {
             let rev = flow.reverse();
             self.client_directions.get_or_insert_with(canon, || rev);
@@ -282,9 +278,7 @@ impl RuleEngine {
             Some(NetworkInfo::Arp(arp)) => {
                 self.check_arp_spoof(arp, ts_ns, &mut out);
             }
-            Some(NetworkInfo::Ip {
-                src_ip, dst_ip, ..
-            }) => {
+            Some(NetworkInfo::Ip { src_ip, dst_ip, .. }) => {
                 if self.config.watchlist.ips.contains(dst_ip) {
                     let (src_port, dst_port, fk) = match &analysis.decoded.transport {
                         Some(TransportInfo::Tcp(t)) => (
@@ -455,9 +449,7 @@ impl RuleEngine {
                             dst_port: udp.dst_port,
                         };
                         let is_outbound = self.resolve_outbound_client_flow(flow, false);
-                        if is_outbound
-                            && udp.dst_port != 53
-                            && !analysis.decoded.payload.is_empty()
+                        if is_outbound && udp.dst_port != 53 && !analysis.decoded.payload.is_empty()
                         {
                             if let Some(eval) = self.beacon_tracker.record_outbound(
                                 flow,
@@ -497,35 +489,22 @@ impl RuleEngine {
         }
 
         // L7 Application Event Rules
-        let (pkt_src_ip, pkt_src_port, pkt_dst_ip, pkt_dst_port) = match (
-            &analysis.decoded.network,
-            &analysis.decoded.transport,
-        ) {
-            (
-                Some(NetworkInfo::Ip {
-                    src_ip, dst_ip, ..
-                }),
-                Some(TransportInfo::Tcp(t)),
-            ) => (*src_ip, t.src_port, *dst_ip, t.dst_port),
-            (
-                Some(NetworkInfo::Ip {
-                    src_ip, dst_ip, ..
-                }),
-                Some(TransportInfo::Udp(u)),
-            ) => (*src_ip, u.src_port, *dst_ip, u.dst_port),
-            (
-                Some(NetworkInfo::Ip {
-                    src_ip, dst_ip, ..
-                }),
-                _,
-            ) => (*src_ip, 0, *dst_ip, 0),
-            _ => (
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                0,
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                0,
-            ),
-        };
+        let (pkt_src_ip, pkt_src_port, pkt_dst_ip, pkt_dst_port) =
+            match (&analysis.decoded.network, &analysis.decoded.transport) {
+                (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(TransportInfo::Tcp(t))) => {
+                    (*src_ip, t.src_port, *dst_ip, t.dst_port)
+                }
+                (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(TransportInfo::Udp(u))) => {
+                    (*src_ip, u.src_port, *dst_ip, u.dst_port)
+                }
+                (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), _) => (*src_ip, 0, *dst_ip, 0),
+                _ => (
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    0,
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    0,
+                ),
+            };
 
         for ev in &analysis.app_events {
             match ev {
@@ -767,8 +746,11 @@ impl RuleEngine {
                             let is_sensitive = audit.sni.as_deref().is_some_and(|s| {
                                 Self::domain_matches_list(s, &self.config.pqc.sensitive_domains)
                             });
-                            let tls_lt_13 = audit.negotiated_tls_version.is_some_and(|v| v < 0x0304);
-                            if is_sensitive || (self.config.pqc.alert_on_classical_tls12 && tls_lt_13) {
+                            let tls_lt_13 =
+                                audit.negotiated_tls_version.is_some_and(|v| v < 0x0304);
+                            if is_sensitive
+                                || (self.config.pqc.alert_on_classical_tls12 && tls_lt_13)
+                            {
                                 let sev = if is_sensitive {
                                     Severity::Warn
                                 } else {
@@ -901,7 +883,9 @@ impl RuleEngine {
         }
 
         // Horizontal scan: distinct destination hosts from same src_ip
-        let h_q = self.horizontal_scans.get_or_insert_with(src_ip, VecDeque::new);
+        let h_q = self
+            .horizontal_scans
+            .get_or_insert_with(src_ip, VecDeque::new);
         h_q.push_back((ts_ns, dst_ip));
         while h_q.front().is_some_and(|(t, _)| *t < cutoff) {
             h_q.pop_front();

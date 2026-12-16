@@ -129,7 +129,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
 fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, compact: bool) {
     let snap = &state.snapshot;
     let header_block = Block::default()
-        .borders(if compact { Borders::BOTTOM } else { Borders::ALL })
+        .borders(if compact {
+            Borders::BOTTOM
+        } else {
+            Borders::ALL
+        })
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER_MUTED))
         .style(Style::default().bg(BG_MANTLE).fg(TEXT_PRIMARY));
@@ -178,11 +182,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, compact: b
         Style::default().fg(TEXT_PRIMARY),
     ));
 
-    let alert_color = if snap
-        .alerts
-        .iter()
-        .any(|a| a.severity == Severity::Critical)
-    {
+    let alert_color = if snap.alerts.iter().any(|a| a.severity == Severity::Critical) {
         CRIMSON
     } else if snap.active_alerts > 0 {
         AMBER
@@ -199,9 +199,14 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, compact: b
         Span::styled("Pkts:", Style::default().fg(TEXT_DIM)),
         Span::styled(
             format!("{} ", snap.captured_packets),
-            Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("({} dec) ", snap.decoded_packets), Style::default().fg(TEXT_SUBTLE)),
+        Span::styled(
+            format!("({} dec) ", snap.decoded_packets),
+            Style::default().fg(TEXT_SUBTLE),
+        ),
         Span::styled("Flows:", Style::default().fg(TEXT_DIM)),
         Span::styled(
             format!("{} ", snap.total_flows),
@@ -210,17 +215,21 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, compact: b
         Span::styled("Alerts:", Style::default().fg(TEXT_DIM)),
         Span::styled(
             format!("{} ", snap.active_alerts),
-            Style::default().fg(alert_color).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(alert_color)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled("Dropped:", Style::default().fg(TEXT_DIM)),
         Span::styled(
             format!("{}", snap.dropped_packets),
-            Style::default().fg(dropped_color).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(dropped_color)
+                .add_modifier(Modifier::BOLD),
         ),
     ]);
 
-    let info_para = Paragraph::new(vec![Line::from(line1_spans), line2])
-        .style(Style::default().bg(BG_MANTLE));
+    let info_para =
+        Paragraph::new(vec![Line::from(line1_spans), line2]).style(Style::default().bg(BG_MANTLE));
     frame.render_widget(info_para, left_area);
 
     let spark_title = format!("Rate {} pkt/s", snap.current_pps);
@@ -318,10 +327,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, compact: b
                 format!("{}_", state.filter_input),
                 Style::default().fg(TEXT_PRIMARY).bg(BG_SURFACE0),
             ),
-            Span::styled(
-                "  [Enter:apply  Esc:cancel]",
-                Style::default().fg(TEXT_DIM),
-            ),
+            Span::styled("  [Enter:apply  Esc:cancel]", Style::default().fg(TEXT_DIM)),
         ];
         if let Some(err) = &state.filter_error {
             spans.push(Span::styled(
@@ -429,8 +435,11 @@ fn render_packets_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Cell::from(pkt.time_display.as_str()).style(Style::default().fg(TEXT_SUBTLE)),
                 Cell::from(pkt.src.as_str()).style(Style::default().fg(TEXT_PRIMARY)),
                 Cell::from(pkt.dst.as_str()).style(Style::default().fg(TEXT_PRIMARY)),
-                Cell::from(pkt.proto.as_str())
-                    .style(Style::default().fg(proto_color).add_modifier(Modifier::BOLD)),
+                Cell::from(pkt.proto.as_str()).style(
+                    Style::default()
+                        .fg(proto_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Cell::from(pkt.len.to_string()).style(Style::default().fg(TEXT_SUBTLE)),
                 Cell::from(pkt.info.as_str()).style(Style::default().fg(proto_color)),
             ])
@@ -461,7 +470,9 @@ fn render_packets_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let mut tbl_state = TableState::default();
     if !filtered.is_empty() {
-        tbl_state.select(Some(state.selected_packet.min(filtered.len().saturating_sub(1))));
+        tbl_state.select(Some(
+            state.selected_packet.min(filtered.len().saturating_sub(1)),
+        ));
     }
     frame.render_stateful_widget(table, table_area, &mut tbl_state);
 
@@ -471,9 +482,11 @@ fn render_packets_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .and_then(|&idx| state.snapshot.packets.get(idx));
 
         let [tree_area, hex_area] = if d_area.width >= 96 {
-            Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)]).areas(d_area)
+            Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
+                .areas(d_area)
         } else {
-            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(d_area)
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .areas(d_area)
         };
 
         render_protocol_tree(frame, tree_area, selected_pkt, state);
@@ -487,7 +500,10 @@ fn render_protocol_tree(
     pkt: Option<&crate::ui::PacketRowSnapshot>,
     state: &AppState,
 ) {
-    let block = panel_block("Protocol Dissection Tree (h/l: layer, Enter: toggle)", false);
+    let block = panel_block(
+        "Protocol Dissection Tree (h/l: layer, Enter: toggle)",
+        false,
+    );
     let Some(p) = pkt else {
         let empty = Paragraph::new("No packet selected").block(block);
         frame.render_widget(empty, area);
@@ -577,8 +593,7 @@ fn render_hex_dump(
                 spans.push(Span::raw(" "));
             }
             let abs_off = base_off.saturating_add(i);
-            let in_highlight = highlight_range
-                .is_some_and(|(s, e)| abs_off >= s && abs_off < e);
+            let in_highlight = highlight_range.is_some_and(|(s, e)| abs_off >= s && abs_off < e);
 
             if let Some(&b) = chunk.get(i) {
                 let style = if in_highlight {
@@ -599,8 +614,7 @@ fn render_hex_dump(
         spans.push(Span::styled(" │", Style::default().fg(BORDER_MUTED)));
         for (i, &b) in chunk.iter().enumerate() {
             let abs_off = base_off.saturating_add(i);
-            let in_highlight = highlight_range
-                .is_some_and(|(s, e)| abs_off >= s && abs_off < e);
+            let in_highlight = highlight_range.is_some_and(|(s, e)| abs_off >= s && abs_off < e);
             let ch = if b.is_ascii_graphic() || b == b' ' {
                 char::from(b)
             } else {
@@ -666,7 +680,10 @@ fn render_alerts_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         if y >= inner.y.saturating_add(inner.height) {
             break;
         }
-        let h = min(card_height, inner.y.saturating_add(inner.height).saturating_sub(y));
+        let h = min(
+            card_height,
+            inner.y.saturating_add(inner.height).saturating_sub(y),
+        );
         if h < 3 {
             break;
         }
@@ -714,7 +731,10 @@ fn render_incident_card(
             sb.rule_id.as_str(),
             Style::default().fg(sev_col).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" — {} ", sb.title), Style::default().fg(TEXT_PRIMARY)),
+        Span::styled(
+            format!(" — {} ", sb.title),
+            Style::default().fg(TEXT_PRIMARY),
+        ),
         Span::styled(
             format!("[hits: {}]", sb.hit_count),
             Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
@@ -742,7 +762,10 @@ fn render_incident_card(
     }
     chain.push(Span::styled(" -> ", Style::default().fg(TEXT_DIM)));
     if let Some(dns) = &sb.dns_domain {
-        chain.push(Span::styled(format!("DNS {dns}"), Style::default().fg(CYAN)));
+        chain.push(Span::styled(
+            format!("DNS {dns}"),
+            Style::default().fg(CYAN),
+        ));
     } else {
         chain.push(Span::styled("DNS -", Style::default().fg(TEXT_DIM)));
     }
@@ -784,9 +807,7 @@ fn render_incident_card(
     let ev_line = Line::from(vec![
         Span::styled("Evidence: ", Style::default().fg(TEXT_DIM)),
         Span::styled(
-            sb.evidence_pcap
-                .as_deref()
-                .unwrap_or("pending / none"),
+            sb.evidence_pcap.as_deref().unwrap_or("pending / none"),
             Style::default().fg(if sb.evidence_pcap.is_some() {
                 EMERALD
             } else {
@@ -796,13 +817,19 @@ fn render_incident_card(
     ]);
 
     let lines = vec![Line::from(hdr_spans), Line::from(chain), ev_line];
-    frame.render_widget(Paragraph::new(lines).style(Style::default().bg(card_bg)), inner);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(card_bg)),
+        inner,
+    );
 }
 
 fn render_alert_detail_panel(frame: &mut Frame<'_>, area: Rect, sb: &IncidentStoryboard) {
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("Summary Line: ", Style::default().fg(BLUE).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Summary Line: ",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(sb.summary_line.as_str(), Style::default().fg(TEXT_PRIMARY)),
         ]),
         Line::from(vec![
@@ -813,7 +840,10 @@ fn render_alert_detail_panel(frame: &mut Frame<'_>, area: Rect, sb: &IncidentSto
 
     if let Some(proc_info) = &sb.process {
         lines.push(Line::from(vec![
-            Span::styled("Process: ", Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Process: ",
+                Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!(
                     "pid={} uid={} comm={} exe={} cmdline={}",
@@ -830,13 +860,19 @@ fn render_alert_detail_panel(frame: &mut Frame<'_>, area: Rect, sb: &IncidentSto
 
     if let Some(ev) = &sb.evidence_pcap {
         lines.push(Line::from(vec![
-            Span::styled("Evidence PCAP: ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Evidence PCAP: ",
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(ev.as_str(), Style::default().fg(EMERALD)),
         ]));
     }
 
     let para = Paragraph::new(lines)
-        .block(panel_block(format!("Alert #{} Storyboard Detail", sb.alert_id), false))
+        .block(panel_block(
+            format!("Alert #{} Storyboard Detail", sb.alert_id),
+            false,
+        ))
         .wrap(Wrap { trim: true });
     frame.render_widget(para, area);
 }
@@ -941,7 +977,10 @@ fn render_flows_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let table = Table::new(rows, widths)
         .header(header)
         .block(panel_block(
-            format!("Flows & Top Talkers ({} flows, sorted by {sort_label} [s])", sorted_idx.len()),
+            format!(
+                "Flows & Top Talkers ({} flows, sorted by {sort_label} [s])",
+                sorted_idx.len()
+            ),
             true,
         ))
         .row_highlight_style(
@@ -954,7 +993,9 @@ fn render_flows_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let mut tbl_state = TableState::default();
     if !sorted_idx.is_empty() {
-        tbl_state.select(Some(state.selected_flow.min(sorted_idx.len().saturating_sub(1))));
+        tbl_state.select(Some(
+            state.selected_flow.min(sorted_idx.len().saturating_sub(1)),
+        ));
     }
     frame.render_stateful_widget(table, table_area, &mut tbl_state);
 
@@ -970,37 +1011,58 @@ fn render_flows_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                         p.exe_path.as_deref().unwrap_or("-"),
                         p.cmdline.as_deref().unwrap_or("-")
                     ),
-                    None => "No live process attribution (offline replay or insufficient permissions)".to_string(),
+                    None => {
+                        "No live process attribution (offline replay or insufficient permissions)"
+                            .to_string()
+                    }
                 };
                 let lines = vec![
                     Line::from(vec![
-                        Span::styled("Endpoint: ", Style::default().fg(BLUE).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "Endpoint: ",
+                            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(
                             format!(
                                 "{}:{} -> {}:{} ({})",
-                                flow.client_ip, flow.client_port, flow.server_ip, flow.server_port, flow.proto
+                                flow.client_ip,
+                                flow.client_port,
+                                flow.server_ip,
+                                flow.server_port,
+                                flow.proto
                             ),
                             Style::default().fg(TEXT_PRIMARY),
                         ),
                     ]),
                     Line::from(vec![
-                        Span::styled("Process: ", Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "Process: ",
+                            Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(proc_desc, Style::default().fg(TEXT_SUBTLE)),
                     ]),
                     Line::from(vec![
-                        Span::styled("TLS/PQC: ", Style::default().fg(MAUVE).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "TLS/PQC: ",
+                            Style::default().fg(MAUVE).add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(
                             format!(
                                 "SNI={} JA4={} PQC={}",
                                 flow.sni.as_deref().unwrap_or("-"),
                                 flow.ja4.as_deref().unwrap_or("-"),
-                                flow.pqc_status.map(|s| s.to_string()).unwrap_or_else(|| "-".to_string())
+                                flow.pqc_status
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "-".to_string())
                             ),
                             Style::default().fg(TEXT_PRIMARY),
                         ),
                     ]),
                     Line::from(vec![
-                        Span::styled("TCP Health: ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "TCP Health: ",
+                            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(
                             format!(
                                 "RTT={} | Retransmissions={} | DupACKs={} | OutOfOrder={}",
@@ -1068,14 +1130,22 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 summary.classical_only,
                 summary.obsolete_draft_pqc
             ),
-            Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
         ));
     frame.render_widget(gauge, gauge_area);
 
-    let bar_w = usize::from(counts_area.width).saturating_sub(6).clamp(10, 80);
+    let bar_w = usize::from(counts_area.width)
+        .saturating_sub(6)
+        .clamp(10, 80);
     let ratio_spans = if let Some(prot_w) = (summary.pqc_protected * bar_w).checked_div(completed) {
-        let down_w = (summary.pqc_downgrade * bar_w).checked_div(completed).unwrap_or(0);
-        let clas_w = (summary.classical_only * bar_w).checked_div(completed).unwrap_or(0);
+        let down_w = (summary.pqc_downgrade * bar_w)
+            .checked_div(completed)
+            .unwrap_or(0);
+        let clas_w = (summary.classical_only * bar_w)
+            .checked_div(completed)
+            .unwrap_or(0);
         let obso_w = bar_w.saturating_sub(prot_w + down_w + clas_w);
         vec![
             Span::styled("█".repeat(prot_w), Style::default().fg(EMERALD)),
@@ -1084,7 +1154,10 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Span::styled("█".repeat(obso_w), Style::default().fg(CRIMSON)),
         ]
     } else {
-        vec![Span::styled("No completed TLS handshakes yet", Style::default().fg(TEXT_DIM))]
+        vec![Span::styled(
+            "No completed TLS handshakes yet",
+            Style::default().fg(TEXT_DIM),
+        )]
     };
 
     let stats_lines = vec![
@@ -1107,7 +1180,10 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("HRR Seen: {} (Downgrades: {})", summary.hrr_count, state.snapshot.hrr_downgrade_count),
+                format!(
+                    "HRR Seen: {} (Downgrades: {})",
+                    summary.hrr_count, state.snapshot.hrr_downgrade_count
+                ),
                 Style::default().fg(CYAN),
             ),
         ]),
@@ -1119,13 +1195,21 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let grouped = group_pqc_sessions(&state.snapshot.tls_sessions);
 
-    let header = Row::new(["SNI", "Server", "Status", "Negotiated Group", "HRR", "Sessions", "JA4"])
-        .style(
-            Style::default()
-                .fg(BLUE)
-                .bg(BG_MANTLE)
-                .add_modifier(Modifier::BOLD),
-        );
+    let header = Row::new([
+        "SNI",
+        "Server",
+        "Status",
+        "Negotiated Group",
+        "HRR",
+        "Sessions",
+        "JA4",
+    ])
+    .style(
+        Style::default()
+            .fg(BLUE)
+            .bg(BG_MANTLE)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let (tbl_area, det_area) = if state.pqc_detail_expanded && table_area.height >= 10 {
         let [t, d] = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
@@ -1145,11 +1229,8 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Cell::from(r.status.to_string())
                     .style(Style::default().fg(col).add_modifier(Modifier::BOLD)),
                 Cell::from(truncate_str(r.group, 24)).style(Style::default().fg(col)),
-                Cell::from(r.hrr_count.to_string()).style(Style::default().fg(if r.hrr_count > 0 {
-                    PEACH
-                } else {
-                    TEXT_DIM
-                })),
+                Cell::from(r.hrr_count.to_string())
+                    .style(Style::default().fg(if r.hrr_count > 0 { PEACH } else { TEXT_DIM })),
                 Cell::from(r.sessions.to_string()).style(Style::default().fg(TEXT_SUBTLE)),
                 Cell::from(truncate_str(r.ja4, 24)).style(Style::default().fg(CYAN)),
             ])
@@ -1169,7 +1250,10 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let row_count = grouped.len();
     let table = Table::new(rows, widths)
         .header(header)
-        .block(panel_block(format!("Per-SNI TLS Breakdown ({row_count} entries)"), true))
+        .block(panel_block(
+            format!("Per-SNI TLS Breakdown ({row_count} entries)"),
+            true,
+        ))
         .row_highlight_style(
             Style::default()
                 .bg(BG_SURFACE0)
@@ -1190,7 +1274,10 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             let s = row.sample;
             let lines = vec![
                 Line::from(vec![
-                    Span::styled("TLS Session: ", Style::default().fg(BLUE).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        "TLS Session: ",
+                        Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(
                         format!(
                             "{} -> {}:{} | SNI={} | Ver={}",
@@ -1204,7 +1291,10 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("JA4 / Raw: ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        "JA4 / Raw: ",
+                        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(
                         format!(
                             "{} | raw={}",
@@ -1215,7 +1305,10 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Offered Groups: ", Style::default().fg(MAUVE).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        "Offered Groups: ",
+                        Style::default().fg(MAUVE).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(
                         if s.offered_groups.is_empty() {
                             "-".to_string()
@@ -1239,7 +1332,8 @@ fn render_pqc_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 fn render_beacons_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let beacons = &state.snapshot.beacons;
     let (tbl_area, det_area) = if state.beacon_detail_expanded && area.height >= 12 {
-        let [t, d] = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)]).areas(area);
+        let [t, d] =
+            Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)]).areas(area);
         (t, Some(d))
     } else {
         (area, None)
@@ -1319,7 +1413,9 @@ fn render_beacons_tab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let mut tbl_state = TableState::default();
     if !beacons.is_empty() {
-        tbl_state.select(Some(state.selected_beacon.min(beacons.len().saturating_sub(1))));
+        tbl_state.select(Some(
+            state.selected_beacon.min(beacons.len().saturating_sub(1)),
+        ));
     }
     frame.render_stateful_widget(table, tbl_area, &mut tbl_state);
 
@@ -1390,7 +1486,9 @@ mod tests {
     use crate::decode::pqc::PqcAuditStatus;
     use crate::detect::beacon::{BeaconEvaluation, BeaconTuple};
     use crate::incident::TrackedFlow;
-    use crate::ui::{BeaconSnapshotRow, PacketRowSnapshot, ProtocolLayerNode, UiSnapshot, UiTlsSession};
+    use crate::ui::{
+        BeaconSnapshotRow, PacketRowSnapshot, ProtocolLayerNode, UiSnapshot, UiTlsSession,
+    };
     use crate::{PqcPostureSummary, TlsSessionSummary};
 
     fn sample_snapshot() -> UiSnapshot {

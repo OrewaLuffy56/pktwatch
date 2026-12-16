@@ -443,7 +443,8 @@ fn parse_server_hello(body: &[u8]) -> Result<ServerHelloInfo, DecodeError> {
 
             match ext_type {
                 0x002b => {
-                    let mut v_rdr = CursorReader::new(ext_data, "TLS ServerHello supported_versions");
+                    let mut v_rdr =
+                        CursorReader::new(ext_data, "TLS ServerHello supported_versions");
                     selected_version = Some(v_rdr.read_u16()?);
                 }
                 0x0033 => {

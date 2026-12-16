@@ -1,15 +1,19 @@
+pub mod picker;
 pub mod views;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use chrono::DateTime;
 use crossbeam_channel::Receiver;
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -227,7 +231,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(initial_snapshot: UiSnapshot, initial_filter: Option<(String, DisplayFilter)>) -> Self {
+    pub fn new(
+        initial_snapshot: UiSnapshot,
+        initial_filter: Option<(String, DisplayFilter)>,
+    ) -> Self {
         let mut expanded_layers = HashSet::new();
         expanded_layers.insert(3);
         expanded_layers.insert(4);
@@ -309,9 +316,13 @@ impl AppState {
             match (fa, fb) {
                 (Some(fa), Some(fb)) => {
                     if self.flow_sort_by_packets {
-                        fb.packets.cmp(&fa.packets).then_with(|| fb.bytes.cmp(&fa.bytes))
+                        fb.packets
+                            .cmp(&fa.packets)
+                            .then_with(|| fb.bytes.cmp(&fa.bytes))
                     } else {
-                        fb.bytes.cmp(&fa.bytes).then_with(|| fb.packets.cmp(&fa.packets))
+                        fb.bytes
+                            .cmp(&fa.bytes)
+                            .then_with(|| fb.packets.cmp(&fa.packets))
                     }
                 }
                 _ => std::cmp::Ordering::Equal,
@@ -332,7 +343,8 @@ impl AppState {
                     if pkt.layers.is_empty() {
                         self.selected_layer = 0;
                     } else {
-                        self.selected_layer = self.selected_layer.min(pkt.layers.len().saturating_sub(1));
+                        self.selected_layer =
+                            self.selected_layer.min(pkt.layers.len().saturating_sub(1));
                     }
                 }
             }
@@ -624,17 +636,13 @@ fn compute_layer_offsets(raw: &RawPacket, analysis: &PacketAnalysis) -> (usize, 
                 .unwrap_or(20);
             ihl.max(20).min(data.len().saturating_sub(l2_len))
         }
-        Some(NetworkInfo::Ip { version: 6, .. }) => {
-            40usize.min(data.len().saturating_sub(l2_len))
-        }
+        Some(NetworkInfo::Ip { version: 6, .. }) => 40usize.min(data.len().saturating_sub(l2_len)),
         _ => 0,
     };
     let l3_end = l2_len.saturating_add(l3_len).min(data.len());
 
     let l4_len = match &analysis.decoded.transport {
-        Some(TransportInfo::Tcp(t)) => {
-            usize::from(t.data_offset).saturating_mul(4).max(20)
-        }
+        Some(TransportInfo::Tcp(t)) => usize::from(t.data_offset).saturating_mul(4).max(20),
         Some(TransportInfo::Udp(_)) => 8,
         Some(TransportInfo::Icmp) => 8,
         _ => 0,
@@ -661,25 +669,18 @@ pub fn build_packet_row(
     };
 
     let (src, dst) = match (&analysis.decoded.network, &analysis.decoded.transport) {
-        (Some(NetworkInfo::Arp(arp)), _) => (
-            arp.sender_ip.to_string(),
-            arp.target_ip.to_string(),
-        ),
-        (
-            Some(NetworkInfo::Ip { src_ip, dst_ip, .. }),
-            Some(TransportInfo::Tcp(t)),
-        ) => (
+        (Some(NetworkInfo::Arp(arp)), _) => (arp.sender_ip.to_string(), arp.target_ip.to_string()),
+        (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(TransportInfo::Tcp(t))) => (
             format!("{src_ip}:{}", t.src_port),
             format!("{dst_ip}:{}", t.dst_port),
         ),
-        (
-            Some(NetworkInfo::Ip { src_ip, dst_ip, .. }),
-            Some(TransportInfo::Udp(u)),
-        ) => (
+        (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(TransportInfo::Udp(u))) => (
             format!("{src_ip}:{}", u.src_port),
             format!("{dst_ip}:{}", u.dst_port),
         ),
-        (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), _) => (src_ip.to_string(), dst_ip.to_string()),
+        (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), _) => {
+            (src_ip.to_string(), dst_ip.to_string())
+        }
         _ => (
             analysis
                 .decoded
@@ -699,7 +700,13 @@ pub fn build_packet_row(
         (_, Some(TransportInfo::Tcp(_))) => "TCP".to_string(),
         (_, Some(TransportInfo::Udp(_))) => "UDP".to_string(),
         (_, Some(TransportInfo::Icmp)) => "ICMP".to_string(),
-        (Some(NetworkInfo::Ip { proto: L4Proto::Other(n), .. }), _) => format!("IP({n})"),
+        (
+            Some(NetworkInfo::Ip {
+                proto: L4Proto::Other(n),
+                ..
+            }),
+            _,
+        ) => format!("IP({n})"),
         _ => "RAW".to_string(),
     };
 
@@ -886,7 +893,10 @@ pub fn build_packet_row(
                 ("Src Port".to_string(), t.src_port.to_string()),
                 ("Dst Port".to_string(), t.dst_port.to_string()),
                 ("Flags".to_string(), format_tcp_flags(t.flags)),
-                ("Seq / Ack".to_string(), format!("{} / {}", t.seq, t.ack_num)),
+                (
+                    "Seq / Ack".to_string(),
+                    format!("{} / {}", t.seq, t.ack_num),
+                ),
                 ("Window".to_string(), t.window.to_string()),
             ];
             if let Some(rtt) = analysis.tcp_health.handshake_rtt_ns {
@@ -900,7 +910,12 @@ pub fn build_packet_row(
                 tcp_fields.push(("Health".to_string(), "Duplicate ACK".to_string()));
             }
             layers.push(ProtocolLayerNode {
-                title: format!("TCP ({} -> {}) [{}]", t.src_port, t.dst_port, format_tcp_flags(t.flags)),
+                title: format!(
+                    "TCP ({} -> {}) [{}]",
+                    t.src_port,
+                    t.dst_port,
+                    format_tcp_flags(t.flags)
+                ),
                 byte_range: clamp_range(l3_end, l4_end),
                 fields: tcp_fields,
             });
@@ -920,7 +935,10 @@ pub fn build_packet_row(
             layers.push(ProtocolLayerNode {
                 title: "ICMP".to_string(),
                 byte_range: clamp_range(l3_end, l4_end),
-                fields: vec![("Payload Len".to_string(), analysis.decoded.payload.len().to_string())],
+                fields: vec![(
+                    "Payload Len".to_string(),
+                    analysis.decoded.payload.len().to_string(),
+                )],
             });
         }
         _ => {}
@@ -933,24 +951,47 @@ pub fn build_packet_row(
         for ev in &analysis.app_events {
             match ev {
                 AppEvent::Dns(dns) => {
-                    l7_title = format!("DNS ({})", if dns.is_response { "Response" } else { "Query" });
+                    l7_title = format!(
+                        "DNS ({})",
+                        if dns.is_response { "Response" } else { "Query" }
+                    );
                     l7_fields.push(("Tx ID".to_string(), format!("{:#06x}", dns.id)));
                     l7_fields.push(("RCODE".to_string(), dns.rcode.to_string()));
                     for q in &dns.questions {
-                        l7_fields.push(("Question".to_string(), format!("{} ({:?})", q.name, q.qtype)));
+                        l7_fields.push((
+                            "Question".to_string(),
+                            format!("{} ({:?})", q.name, q.qtype),
+                        ));
                     }
                     for ans in &dns.answers {
-                        l7_fields.push(("Answer".to_string(), format!("{} -> {:?}", ans.name, ans.rdata)));
+                        l7_fields.push((
+                            "Answer".to_string(),
+                            format!("{} -> {:?}", ans.name, ans.rdata),
+                        ));
                     }
                 }
                 AppEvent::Http { message, .. } => {
                     l7_title = "HTTP/1.x".to_string();
                     match &message.kind {
-                        HttpKind::Request { method, path, version } => {
-                            l7_fields.push(("Request".to_string(), format!("{method} {path} {version}")));
+                        HttpKind::Request {
+                            method,
+                            path,
+                            version,
+                        } => {
+                            l7_fields.push((
+                                "Request".to_string(),
+                                format!("{method} {path} {version}"),
+                            ));
                         }
-                        HttpKind::Response { version, status_code, reason } => {
-                            l7_fields.push(("Response".to_string(), format!("{version} {status_code} {reason}")));
+                        HttpKind::Response {
+                            version,
+                            status_code,
+                            reason,
+                        } => {
+                            l7_fields.push((
+                                "Response".to_string(),
+                                format!("{version} {status_code} {reason}"),
+                            ));
                         }
                     }
                     if let Some(h) = &message.host {
@@ -967,7 +1008,12 @@ pub fn build_packet_row(
                     l7_title = "FTP Cleartext".to_string();
                     l7_fields.push(("Command".to_string(), (*command).to_string()));
                 }
-                AppEvent::TlsHandshake { audit, client_hello, server_hello, .. } => {
+                AppEvent::TlsHandshake {
+                    audit,
+                    client_hello,
+                    server_hello,
+                    ..
+                } => {
                     l7_title = format!("TLS Handshake [{}]", audit.status);
                     if let Some(sni) = &audit.sni {
                         l7_fields.push(("SNI".to_string(), sni.clone()));
@@ -978,10 +1024,14 @@ pub fn build_packet_row(
                     }
                     l7_fields.push(("PQC Status".to_string(), audit.status.to_string()));
                     if let Some(g) = audit.negotiated_group {
-                        l7_fields.push(("Negotiated Group".to_string(), format!("{} ({g:#06x})", named_group_name(g))));
+                        l7_fields.push((
+                            "Negotiated Group".to_string(),
+                            format!("{} ({g:#06x})", named_group_name(g)),
+                        ));
                     }
                     if audit.hrr_seen {
-                        l7_fields.push(("HRR".to_string(), "HelloRetryRequest observed".to_string()));
+                        l7_fields
+                            .push(("HRR".to_string(), "HelloRetryRequest observed".to_string()));
                     }
                     if let Some(ch) = client_hello {
                         let groups: Vec<String> = ch
@@ -1000,7 +1050,10 @@ pub fn build_packet_row(
             }
         }
         if l7_fields.is_empty() {
-            l7_fields.push(("Raw Payload".to_string(), format!("{} bytes", analysis.decoded.payload.len())));
+            l7_fields.push((
+                "Raw Payload".to_string(),
+                format!("{} bytes", analysis.decoded.payload.len()),
+            ));
         }
 
         layers.push(ProtocolLayerNode {
@@ -1027,23 +1080,41 @@ pub fn build_packet_row(
     }
 }
 
-struct TerminalGuard {
+static TERMINAL_PANIC_HOOK: Once = Once::new();
+
+fn install_terminal_panic_hook() {
+    TERMINAL_PANIC_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen, Show);
+            let _ = disable_raw_mode();
+            prev(info);
+        }));
+    });
+}
+
+pub(crate) struct TerminalGuard {
     raw_enabled: bool,
     alt_entered: bool,
+    mouse_enabled: bool,
     restored: bool,
 }
 
 impl TerminalGuard {
-    fn enter() -> io::Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
+    pub(crate) fn enter() -> io::Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
+        install_terminal_panic_hook();
         enable_raw_mode()?;
         let mut guard = Self {
             raw_enabled: true,
             alt_entered: false,
+            mouse_enabled: false,
             restored: false,
         };
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         guard.alt_entered = true;
+        guard.mouse_enabled = true;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
@@ -1055,8 +1126,11 @@ impl TerminalGuard {
             return;
         }
         self.restored = true;
+        let mut stdout = io::stdout();
+        if self.mouse_enabled {
+            let _ = execute!(stdout, DisableMouseCapture);
+        }
         if self.alt_entered {
-            let mut stdout = io::stdout();
             let _ = execute!(stdout, LeaveAlternateScreen, Show);
         }
         if self.raw_enabled {

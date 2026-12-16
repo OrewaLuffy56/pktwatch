@@ -149,32 +149,26 @@ impl DecodedPacket {
                 "ARP op={} {} -> {}",
                 arp.operation, arp.sender_ip, arp.target_ip
             ),
-            (
-                Some(NetworkInfo::Ip {
-                    src_ip, dst_ip, ..
-                }),
-                Some(TransportInfo::Tcp(tcp)),
-            ) => format!(
-                "{}:{} -> {}:{} TCP len={}",
-                src_ip,
-                tcp.src_port,
-                dst_ip,
-                tcp.dst_port,
-                self.payload.len()
-            ),
-            (
-                Some(NetworkInfo::Ip {
-                    src_ip, dst_ip, ..
-                }),
-                Some(TransportInfo::Udp(udp)),
-            ) => format!(
-                "{}:{} -> {}:{} UDP len={}",
-                src_ip,
-                udp.src_port,
-                dst_ip,
-                udp.dst_port,
-                self.payload.len()
-            ),
+            (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(TransportInfo::Tcp(tcp))) => {
+                format!(
+                    "{}:{} -> {}:{} TCP len={}",
+                    src_ip,
+                    tcp.src_port,
+                    dst_ip,
+                    tcp.dst_port,
+                    self.payload.len()
+                )
+            }
+            (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(TransportInfo::Udp(udp))) => {
+                format!(
+                    "{}:{} -> {}:{} UDP len={}",
+                    src_ip,
+                    udp.src_port,
+                    dst_ip,
+                    udp.dst_port,
+                    self.payload.len()
+                )
+            }
             (
                 Some(NetworkInfo::Ip {
                     src_ip,

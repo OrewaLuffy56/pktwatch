@@ -164,7 +164,9 @@ impl ProcfsAttributor {
                 if let Some(entry) = sockets.get(&(proto, mapped, local_port)) {
                     return Some(*entry);
                 }
-                if let Some(entry) = sockets.get(&(proto, IpAddr::V4(Ipv4Addr::UNSPECIFIED), local_port)) {
+                if let Some(entry) =
+                    sockets.get(&(proto, IpAddr::V4(Ipv4Addr::UNSPECIFIED), local_port))
+                {
                     return Some(*entry);
                 }
                 sockets
@@ -452,8 +454,11 @@ mod tests {
         fs::write(root.join("4182/comm"), "python3\n").expect("write comm");
         fs::write(root.join("4182/cmdline"), b"python3\0agent.py\0--beacon\0")
             .expect("write cmdline");
-        fs::write(root.join("4182/status"), "Name:\tpython3\nUid:\t1000\t1000\t1000\t1000\n")
-            .expect("write status");
+        fs::write(
+            root.join("4182/status"),
+            "Name:\tpython3\nUid:\t1000\t1000\t1000\t1000\n",
+        )
+        .expect("write status");
         symlink("/usr/bin/python3.12", root.join("4182/exe")).expect("symlink exe");
         symlink("socket:[555001]", root.join("4182/fd/3")).expect("symlink fd 3");
         symlink("socket:[555002]", root.join("4182/fd/4")).expect("symlink fd 4");

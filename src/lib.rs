@@ -3,6 +3,7 @@ pub mod capture;
 pub mod config;
 pub mod decode;
 pub mod detect;
+pub mod doctor;
 pub mod incident;
 pub mod storage;
 pub mod ui;
@@ -30,7 +31,7 @@ use config::{Config, DisplayFilter, Severity};
 use decode::analyzer::{PacketAnalysis, ProtocolAnalyzer};
 use decode::pqc::{named_group_name, PqcAuditStatus, PqcAuditor, TlsFlowAudit};
 use decode::tcp_reassembly::{ReassemblerConfig, ReassemblyStats};
-use decode::{dissect_packet, DecodedPacket, DecodeError, NetworkInfo};
+use decode::{dissect_packet, DecodeError, DecodedPacket, NetworkInfo};
 use detect::{AlertEngine, AlertEvent};
 use incident::slicer::{CompletedSlice, EvidenceSlicer};
 use incident::storyboard::IncidentStoryboard;
@@ -155,10 +156,11 @@ pub fn replay_pcap_with_protocol_analysis(
     let mut analyzer = ProtocolAnalyzer::new(ReassemblerConfig::default());
     let mut analyses = Vec::new();
 
-    let pipeline = run_source_pipeline(source, PipelineConfig::default(), stop, |_raw, decoded| {
-        let analysis = analyzer.process_packet(decoded.clone());
-        analyses.push(analysis);
-    })?;
+    let pipeline =
+        run_source_pipeline(source, PipelineConfig::default(), stop, |_raw, decoded| {
+            let analysis = analyzer.process_packet(decoded.clone());
+            analyses.push(analysis);
+        })?;
 
     let tls_sessions = analyzer.pqc_auditor.sessions().cloned().collect();
     let reassembly_stats = analyzer.reassembler.stats();
@@ -185,6 +187,10 @@ pub struct FullAnalysisOptions {
     pub source_label: Option<String>,
     pub attributor: Option<Arc<dyn ProcessAttributor>>,
     pub backpressure_policy: BackpressurePolicy,
+    pub enable_active_probes: bool,
+    pub web_enabled: bool,
+    pub web_port: u16,
+    pub mmdb_paths: Vec<PathBuf>,
 }
 
 impl fmt::Debug for FullAnalysisOptions {
@@ -200,6 +206,10 @@ impl fmt::Debug for FullAnalysisOptions {
             .field("source_label", &self.source_label)
             .field("has_custom_attributor", &self.attributor.is_some())
             .field("backpressure_policy", &self.backpressure_policy)
+            .field("enable_active_probes", &self.enable_active_probes)
+            .field("web_enabled", &self.web_enabled)
+            .field("web_port", &self.web_port)
+            .field("mmdb_paths", &self.mmdb_paths)
             .finish()
     }
 }
@@ -219,6 +229,10 @@ impl Default for FullAnalysisOptions {
             source_label: None,
             attributor: None,
             backpressure_policy: BackpressurePolicy::Block,
+            enable_active_probes: false,
+            web_enabled: false,
+            web_port: 7878,
+            mmdb_paths: Vec::new(),
         }
     }
 }
@@ -547,14 +561,13 @@ pub fn run_full_source_pipeline_with_ui(
         }
 
         let correlated_domain = match &analysis.decoded.network {
-            Some(NetworkInfo::Ip {
-                src_ip, dst_ip, ..
-            }) => correlation.lookup_domain(*src_ip, *dst_ip),
+            Some(NetworkInfo::Ip { src_ip, dst_ip, .. }) => {
+                correlation.lookup_domain(*src_ip, *dst_ip)
+            }
             _ => None,
         };
 
-        let alert_events =
-            alert_engine.process_packet(&analysis, correlated_domain.as_deref());
+        let alert_events = alert_engine.process_packet(&analysis, correlated_domain.as_deref());
         let mut had_new_alert = false;
 
         for ev in alert_events {
@@ -595,14 +608,8 @@ pub fn run_full_source_pipeline_with_ui(
                     alert_order.push(alert_id);
 
                     if need_slice {
-                        let evicted_slices = slicer.trigger(
-                            alert_id,
-                            &rule_id,
-                            src_ip,
-                            dst_ip,
-                            trigger_ts,
-                            &ring,
-                        );
+                        let evicted_slices =
+                            slicer.trigger(alert_id, &rule_id, src_ip, dst_ip, trigger_ts, &ring);
                         attach_completed_slices(
                             evicted_slices,
                             &mut storyboards,
@@ -801,7 +808,9 @@ pub fn run_tui_pipeline(
     let analyzer_stop = Arc::clone(&stop);
     let analyzer_handle = std::thread::Builder::new()
         .name("pktwatch-analyzer".to_string())
-        .spawn(move || run_full_source_pipeline_with_ui(source, options, analyzer_stop, Some(ui_tx)))
+        .spawn(move || {
+            run_full_source_pipeline_with_ui(source, options, analyzer_stop, Some(ui_tx))
+        })
         .map_err(PipelineError::Io)?;
 
     let ui_res = ui::run_tui_event_loop(ui_rx, initial_snapshot, initial_filter, Arc::clone(&stop));
