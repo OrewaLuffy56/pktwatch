@@ -1,6 +1,6 @@
 [package]
 name = "pktwatch"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Memory-safe Rust packet analyzer, real-time alert engine, and RFC 10024 Post-Quantum TLS auditor"
 license = "MIT"
