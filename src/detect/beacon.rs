@@ -1,17 +1,32 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{BeaconConfig, Severity};
 use crate::decode::tcp_reassembly::FlowKey;
 
 const BURST_MERGE_WINDOW_NS: i64 = 1_000_000_000; // 1.0s per-connection handshake+request grouping
 const MAX_FLOW_BURST_CACHE: usize = 10_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BeaconTuple {
     pub src_ip: IpAddr,
     pub dst_ip: IpAddr,
     pub dst_port: u16,
+}
+
+pub fn is_beacon_excluded_target(src_ip: IpAddr, dst_ip: IpAddr, dst_port: u16) -> bool {
+    let is_excluded_ip = |ip: IpAddr| match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+            None => v6.is_unspecified() || v6.is_multicast(),
+        },
+    };
+    is_excluded_ip(src_ip)
+        || is_excluded_ip(dst_ip)
+        || matches!(dst_port, 1900 | 5353 | 8008 | 8009)
 }
 
 #[derive(Debug, Clone)]
@@ -34,7 +49,7 @@ struct ActiveBurst {
     event_id: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BeaconEvaluation {
     pub tuple: BeaconTuple,
     pub sample_count: usize,
@@ -78,12 +93,10 @@ impl BeaconTracker {
         }
         if let Some(d) = domain {
             let lower = d.to_ascii_lowercase();
-            if self
-                .config
-                .allowlist_domains
-                .iter()
-                .any(|a| lower == a.to_ascii_lowercase() || lower.ends_with(&format!(".{}", a.to_ascii_lowercase())))
-            {
+            if self.config.allowlist_domains.iter().any(|a| {
+                lower == a.to_ascii_lowercase()
+                    || lower.ends_with(&format!(".{}", a.to_ascii_lowercase()))
+            }) {
                 return true;
             }
         }
@@ -206,7 +219,9 @@ impl BeaconTracker {
             dst_ip: flow.dst_ip,
             dst_port: flow.dst_port,
         };
-        if self.is_allowlisted(&tuple, domain) {
+        if is_beacon_excluded_target(tuple.src_ip, tuple.dst_ip, tuple.dst_port)
+            || self.is_allowlisted(&tuple, domain)
+        {
             return None;
         }
 
@@ -215,6 +230,9 @@ impl BeaconTracker {
     }
 
     pub fn evaluate(&self, tuple: &BeaconTuple) -> Option<BeaconEvaluation> {
+        if is_beacon_excluded_target(tuple.src_ip, tuple.dst_ip, tuple.dst_port) {
+            return None;
+        }
         let hist = self.histories.get(tuple)?;
         let n_samples = hist.samples.len();
         if n_samples < self.config.min_samples.max(3) {
@@ -316,5 +334,69 @@ impl BeaconTracker {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn beacon_tracker_excludes_multicast_broadcast_unspecified_and_lan_discovery_ports() {
+        let mut tracker = BeaconTracker::new(BeaconConfig::default());
+        let src = IpAddr::V4(Ipv4Addr::new(192, 168, 29, 123));
+
+        let excluded_targets = [
+            (IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)), 5353),
+            (IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)), 1900),
+            (
+                IpAddr::V6("ff02::fb".parse::<Ipv6Addr>().expect("v6")),
+                5353,
+            ),
+            (IpAddr::V4(Ipv4Addr::BROADCAST), 67),
+            (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 443),
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 29, 71)), 8009),
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 29, 71)), 8008),
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 29, 86)), 5353),
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 29, 1)), 1900),
+        ];
+
+        for i in 0..14i64 {
+            let ts = 1_000_000_000 + i * 10_000_000_000;
+            for &(dst, port) in &excluded_targets {
+                let fk = FlowKey {
+                    src_ip: src,
+                    src_port: 40000,
+                    dst_ip: dst,
+                    dst_port: port,
+                };
+                assert!(is_beacon_excluded_target(src, dst, port));
+                let eval = tracker.record_outbound(fk, ts, 128, None);
+                assert!(
+                    eval.is_none(),
+                    "excluded target {dst}:{port} must not score as beacon"
+                );
+            }
+        }
+        assert!(tracker.evaluations().is_empty());
+
+        // True external C2 periodic traffic still triggers cleanly
+        let c2_dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+        let mut fired = None;
+        for i in 0..12i64 {
+            let fk = FlowKey {
+                src_ip: src,
+                src_port: 51000 + u16::try_from(i).unwrap_or(0),
+                dst_ip: c2_dst,
+                dst_port: 443,
+            };
+            if let Some(ev) = tracker.record_outbound(fk, (i + 1) * 10_000_000_000, 128, None) {
+                fired = Some(ev);
+            }
+        }
+        let eval = fired.expect("periodic external HTTPS traffic must evaluate");
+        assert!(eval.beacon_score >= 0.70);
+        assert_eq!(tracker.evaluations().len(), 1);
     }
 }

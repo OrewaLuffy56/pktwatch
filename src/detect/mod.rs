@@ -129,7 +129,9 @@ impl AlertEngine {
                 }
             }
 
-            if !self.dedup_table.contains_key(&key) && self.dedup_table.len() >= MAX_ACTIVE_DEDUP_KEYS {
+            if !self.dedup_table.contains_key(&key)
+                && self.dedup_table.len() >= MAX_ACTIVE_DEDUP_KEYS
+            {
                 self.evict_dedup_if_needed();
             }
 

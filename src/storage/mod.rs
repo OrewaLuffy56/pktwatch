@@ -89,10 +89,13 @@ impl StorageDispatcher {
                     .as_deref()
                     .and_then(|p| JsonlSink::open(p).ok());
 
-                let webhook_rt = cfg
-                    .webhook_url
-                    .as_ref()
-                    .and_then(|_| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().ok());
+                let webhook_rt = cfg.webhook_url.as_ref().and_then(|_| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_all()
+                        .build()
+                        .ok()
+                });
                 let webhook_client = cfg.webhook_url.as_ref().map(|_| reqwest::Client::new());
 
                 let interval = Duration::from_millis(cfg.batch_interval_ms.max(50));

@@ -1,6 +1,6 @@
 [package]
 name = "pktwatch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Memory-safe Rust packet analyzer, real-time alert engine, and RFC 10024 Post-Quantum TLS auditor"
 license = "MIT"
@@ -18,11 +18,16 @@ default = ["live-capture"]
 live-capture = ["dep:pcap"]
 
 [dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
 crossterm = "0.29"
 etherparse = "0.16"
+hkdf = "0.12"
+hmac = "0.12"
+maxminddb = "0.24"
 pcap = { version = "2", optional = true }
 pcap-file = "2"
 ratatui = "0.30"
@@ -37,3 +42,9 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_LibraryLoader", "Win32_System_Threading"] }

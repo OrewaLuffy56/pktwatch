@@ -5,7 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::attribution::{L4Proto, ProcessAttributor, ProcessInfo};
+use crate::attribution::{
+    collect_concrete_bound_ips, is_verified_local_host_ip, lookup_socket_wildcard, L4Proto,
+    ProcessAttributor, ProcessInfo,
+};
+use crate::incident::topology::{
+    detect_live_local_ips, parse_proc_fib_trie_local_ips, parse_proc_if_inet6,
+};
 
 const DEFAULT_PROCFS_TTL: Duration = Duration::from_secs(2);
 const MAX_CACHED_SOCKETS: usize = 100_000;
@@ -25,6 +31,8 @@ struct ProcfsCache {
     last_refresh: Option<Instant>,
     sockets: HashMap<(L4Proto, IpAddr, u16), ProcSocketEntry>,
     inodes: HashMap<u64, ProcessInfo>,
+    bound_ips: HashSet<IpAddr>,
+    iface_ips: HashSet<IpAddr>,
 }
 
 pub struct ProcfsAttributor {
@@ -63,7 +71,19 @@ impl ProcfsAttributor {
 
         cache.sockets.clear();
         cache.inodes.clear();
+        cache.bound_ips.clear();
+        cache.iface_ips.clear();
         cache.last_refresh = Some(now);
+
+        if let Ok(fib) = fs::read_to_string(self.proc_root.join("net/fib_trie")) {
+            cache.iface_ips.extend(parse_proc_fib_trie_local_ips(&fib));
+        }
+        if let Ok(inet6) = fs::read_to_string(self.proc_root.join("net/if_inet6")) {
+            cache.iface_ips.extend(parse_proc_if_inet6(&inet6));
+        }
+        if self.proc_root == Path::new("/proc") {
+            cache.iface_ips.extend(detect_live_local_ips());
+        }
 
         let tables = [
             ("net/tcp", L4Proto::Tcp, false),
@@ -90,6 +110,7 @@ impl ProcfsAttributor {
                     .insert((entry.proto, entry.local_ip, entry.local_port), entry);
             }
         }
+        cache.bound_ips = collect_concrete_bound_ips(&cache.sockets);
 
         if needed_inodes.is_empty() {
             return;
@@ -154,35 +175,24 @@ impl ProcfsAttributor {
         proto: L4Proto,
         local_ip: IpAddr,
         local_port: u16,
+        allow_wildcard: bool,
     ) -> Option<ProcSocketEntry> {
-        if let Some(exact) = sockets.get(&(proto, local_ip, local_port)) {
-            return Some(*exact);
-        }
-        match local_ip {
-            IpAddr::V4(v4) => {
-                let mapped = IpAddr::V6(v4.to_ipv6_mapped());
-                if let Some(entry) = sockets.get(&(proto, mapped, local_port)) {
-                    return Some(*entry);
-                }
-                if let Some(entry) = sockets.get(&(proto, IpAddr::V4(Ipv4Addr::UNSPECIFIED), local_port)) {
-                    return Some(*entry);
-                }
-                sockets
-                    .get(&(proto, IpAddr::V6(Ipv6Addr::UNSPECIFIED), local_port))
-                    .copied()
-            }
-            IpAddr::V6(_) => sockets
-                .get(&(proto, IpAddr::V6(Ipv6Addr::UNSPECIFIED), local_port))
-                .copied(),
-        }
+        lookup_socket_wildcard(sockets, proto, local_ip, local_port, allow_wildcard)
     }
 }
 
 impl ProcessAttributor for ProcfsAttributor {
+    fn is_system_attributor(&self) -> bool {
+        true
+    }
+
     fn resolve(&self, proto: L4Proto, local_ip: IpAddr, local_port: u16) -> Option<ProcessInfo> {
         let mut cache = self.cache.lock().ok()?;
         self.refresh_cache(&mut cache);
-        let sock = Self::lookup_socket(&cache.sockets, proto, local_ip, local_port)?;
+        let allow_wildcard =
+            is_verified_local_host_ip(local_ip, &cache.bound_ips, &cache.iface_ips);
+        let sock =
+            Self::lookup_socket(&cache.sockets, proto, local_ip, local_port, allow_wildcard)?;
         let mut info = cache.inodes.get(&sock.inode)?.clone();
         if info.uid == u32::MAX {
             info.uid = sock.uid;
@@ -452,8 +462,11 @@ mod tests {
         fs::write(root.join("4182/comm"), "python3\n").expect("write comm");
         fs::write(root.join("4182/cmdline"), b"python3\0agent.py\0--beacon\0")
             .expect("write cmdline");
-        fs::write(root.join("4182/status"), "Name:\tpython3\nUid:\t1000\t1000\t1000\t1000\n")
-            .expect("write status");
+        fs::write(
+            root.join("4182/status"),
+            "Name:\tpython3\nUid:\t1000\t1000\t1000\t1000\n",
+        )
+        .expect("write status");
         symlink("/usr/bin/python3.12", root.join("4182/exe")).expect("symlink exe");
         symlink("socket:[555001]", root.join("4182/fd/3")).expect("symlink fd 3");
         symlink("socket:[555002]", root.join("4182/fd/4")).expect("symlink fd 4");
@@ -489,6 +502,67 @@ mod tests {
         let noop = crate::attribution::NoopAttributor;
         assert!(noop
             .resolve(L4Proto::Tcp, IpAddr::V4(Ipv4Addr::new(10, 0, 2, 15)), 51000)
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wildcard_udp_never_attributes_remote_lan_or_multicast_peers() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("net")).expect("net dir");
+        fs::create_dir_all(root.join("9001/fd")).expect("pid fd dir");
+
+        fs::write(
+            root.join("net/udp"),
+            "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   0: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   102        0 881001 2 0000000000000000 0
+",
+        )
+        .expect("write net/udp");
+        fs::write(
+            root.join("net/fib_trie"),
+            "\
+Local:
+  +-- 192.168.29.123/32
+     |-- 192.168.29.123
+        /32 host LOCAL
+",
+        )
+        .expect("write net/fib_trie");
+        fs::write(root.join("9001/comm"), "avahi-daemon\n").expect("write comm");
+        fs::write(root.join("9001/cmdline"), b"avahi-daemon\0").expect("write cmdline");
+        fs::write(
+            root.join("9001/status"),
+            "Name:\tavahi-daemon\nUid:\t102\t102\n",
+        )
+        .expect("write status");
+        symlink("socket:[881001]", root.join("9001/fd/3")).expect("symlink fd 3");
+
+        let attr = ProcfsAttributor::with_proc_root(root.to_path_buf(), Duration::from_secs(2));
+        // Verified local interface IP resolves via 0.0.0.0:5353 wildcard socket
+        let local_res = attr.resolve(
+            L4Proto::Udp,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 29, 123)),
+            5353,
+        );
+        assert_eq!(local_res.as_ref().map(|p| p.pid), Some(9001));
+
+        // Remote LAN peer (.86) and mDNS multicast MUST NOT inherit local avahi-daemon
+        assert!(attr
+            .resolve(
+                L4Proto::Udp,
+                IpAddr::V4(Ipv4Addr::new(192, 168, 29, 86)),
+                5353
+            )
+            .is_none());
+        assert!(attr
+            .resolve(
+                L4Proto::Udp,
+                IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)),
+                5353
+            )
             .is_none());
     }
 }

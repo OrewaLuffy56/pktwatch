@@ -416,7 +416,7 @@ pub fn build_dns_a_response(id: u16, domain: &str, answer_ip: Ipv4Addr) -> Vec<u
     out.extend_from_slice(&encode_dns_name(domain));
     out.extend_from_slice(&1u16.to_be_bytes()); // A
     out.extend_from_slice(&1u16.to_be_bytes()); // IN
-    // Answer using compression pointer 0xC00C pointing to question name at offset 12
+                                                // Answer using compression pointer 0xC00C pointing to question name at offset 12
     out.extend_from_slice(&[0xC0, 0x0C]);
     out.extend_from_slice(&1u16.to_be_bytes()); // A
     out.extend_from_slice(&1u16.to_be_bytes()); // IN

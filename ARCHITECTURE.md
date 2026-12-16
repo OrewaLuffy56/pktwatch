@@ -15,8 +15,9 @@
 ```text
 +-----------------------------------------------------------------------+
 | Capture OS Thread ("pktwatch-capture")                                |
-|   PacketSource: LivePcapSource (libpcap + BPF) | OfflinePcapSource    |
-|     - Produces RawPacket { index, timestamp_ns, link_type, data }     |
+|   PacketSource: LivePcapSource (single or multi -i MergedPacketSource) |
+|                OfflinePcapSource (PCAP / PCAPNG IDB tracking)          |
+|     - Produces RawPacket { index, timestamp_ns, link_type, interface }|
 +----------------------------------+------------------------------------+
                                    |
      crossbeam_channel::bounded::<RawPacket>(8192)
@@ -30,13 +31,15 @@
 |   2. EvidenceSlicer post-trigger feed (10s forward packet collection) |
 |   3. L2-L4 Dissector (etherparse: Eth=1, SLL=113, SLL2=276, Raw=101)  |
 |      + bounded ARP parser (EtherType 0x0806)                          |
-|   4. TcpReassembler (per-4-tuple, max 10k flows, 60s idle/LRU, 16KiB) |
-|   5. L7 Decoders:                                                     |
-|      - DNS (UDP/TCP 53, loop-safe RFC 1035 name decompression)        |
+|   4. TcpReassembler (per-4-tuple, 10k flows, Outbound RTT/Jitter, Keep-Alive) |
+|   5. L7 & QUIC Decoders:                                              |
+|      - DNS (UDP/TCP 53, loop-safe RFC 1035 decompression + spans)      |
 |      - HTTP/1.x (request/response + Authorization Basic/Bearer + FTP) |
-|      - TLS 1.2/1.3 ClientHello / ServerHello / HelloRetryRequest      |
-|      - JA4 Fingerprinter (RFC 8701 GREASE filter + a_b_c + ja4_raw)   |
-|      - RFC 10024 PQC Auditor (X25519MLKEM768 / draft 0x6399 / HRR)    |
+|      - TLS 1.2/1.3 (record + bare handshake, field spans, Client/Srv) |
+|      - QUIC v1 (0x00000001) & v2 (0x6b3343cf) Initial AEAD + CRYPTO    |
+|      - JA4 Fingerprinter (TCP TLS t13d... & QUIC q13d...)              |
+|      - RFC 10024 PQC Auditor (X25519MLKEM768 / draft / HRR / QUIC)    |
+|      - IpEnricher (offline MaxMind .mmdb 10k LRU + IANA port service) |
 |   6. AlertEngine:                                                     |
 |      - Threshold/Rate (PORT_SCAN, SYN_FLOOD, DNS_TUNNELING/SPIKE)     |
 |      - Signature/Payload (CLEARTEXT_CRED, WEAK_TLS, WATCHLIST, PQC)   |
@@ -45,7 +48,7 @@
 |      - BeaconTracker (3-tuple C2 timing/size jitter scorer)           |
 |      - Deduplication & Cooldown (key=(rule_id, src_ip, dst_ip), 30s)  |
 |   7. CorrelationHub:                                                  |
-|      - Bounded DNS + TLS + Flow caches -> StoryboardBuilder           |
+|      - CorrelationHub: Bounded DNS/TLS/Flow caches, NetworkTopology, Storyboard|
 |      - New alert >= WARN -> EvidenceSlicer pre(30s)+post(10s) PCAP    |
 +----------------------------------+------------------------------------+
                                    |
@@ -71,10 +74,11 @@
 
 ### 3.1 Capture (`src/capture/`)
 - `LinkType`: `Ethernet(1)`, `LinuxSll(113)`, `LinuxSll2(276)`, `RawIp(101)`, `Other(u32)`.
-- `RawPacket`: `{ index: u64, timestamp_ns: i64, link_type: LinkType, orig_len: u32, data: Vec<u8> }`.
+- `RawPacket`: `{ index: u64, timestamp_ns: i64, link_type: LinkType, orig_len: u32, data: Vec<u8>, interface: Option<String> }`.
 - `PacketSource` trait: `fn link_type(&self) -> LinkType; fn next_packet(&mut self) -> Result<Option<RawPacket>, CaptureError>;`.
-  - `OfflinePcapSource`: reads both `.pcap` (`PcapReader`) and `.pcapng` (`PcapNgReader`, tracking per-interface `LinkType` and timestamp resolution).
-  - `LivePcapSource` (`#[cfg(feature = "live-capture")]`): wraps `pcap::Capture<pcap::Active>`, applies optional BPF filter, polls with `100ms` timeout and atomic shutdown flag.
+  - `OfflinePcapSource`: reads both `.pcap` (`PcapReader`) and `.pcapng` (`PcapNgReader`, tracking per-interface `LinkType`, `IfName` from IDB, and timestamp resolution).
+  - `LivePcapSource` (`#[cfg(feature = "live-capture")]`): wraps `pcap::Capture<pcap::Active>`, applies optional BPF filter, polls cleanly, and guards Windows Npcap (`SetDllDirectoryW("C:\\Windows\\System32\\Npcap")` + delay-loaded `wpcap.dll` presence check).
+  - `MergedPacketSource`: spawns one `LivePcapSource` reader per deduplicated `-i` interface, merges via a bounded 25ms / 512-packet timestamp-order buffer, and assigns globally monotonic `RawPacket.index` values.
 - `RingBuffer`: bounded `VecDeque<RawPacket>` enforcing `current_bytes <= max_bytes` (default `50 MiB`) and `newest_ts - oldest_ts <= max_age_ns` (default `60s`). Provides `snapshot(from_ns, to_ns, predicate)` for `EvidenceSlicer`.
 - `CaptureStats`: shared `dropped_packets: Arc<AtomicU64>`, `captured_packets: Arc<AtomicU64>`, `processed_packets: Arc<AtomicU64>`.
 
@@ -101,9 +105,10 @@
   - Parses `ServerHello` (checks RFC 8446 HelloRetryRequest `random` magic constant, `supported_versions` single `u16`, `key_share` selected group / HRR 2-byte selected group).
 - `Ja4Fingerprint` (`src/decode/ja4.rs`):
   - Exact FoxIO JA4 specification: `is_grease(v)` strips GREASE from `supported_versions`, `cipher_suites`, `extensions`, `alpn`, and `signature_algorithms`. Computes `{a}_{b}_{c}` and exposes `ja4_raw` (`{a}_{b_raw}_{c_raw}`).
-- `PqcAuditor` (`src/decode/pqc.rs`):
-  - Classifies RFC 10024 named groups (`0x11EC` `X25519MLKEM768`, `0x11EB` `SecP256r1MLKEM768`, `0x11ED` `SecP384r1MLKEM1024`, `0x6399` `X25519Kyber768Draft00`, classical curves).
-  - Tracks per-flow TLS posture across `ClientHello` -> optional `HelloRetryRequest` (`hrr_seen = true`) -> `ServerHello`: `PqcProtected`, `PqcDowngrade`, `ClassicalOnly`, `ObsoleteDraftPqc`, `Pending`.
+- `ProtocolAnalyzer` (`src/decode/analyzer.rs`), `QuicInitialTracker` (`src/decode/quic.rs`), & `IpEnricher` (`src/decode/enrich.rs`):
+  - `QuicInitialTracker`: handles RFC 9000 varints & coalesced datagrams, ignores Version Negotiation (`0x00000000`), distinguishes QUIC v1 (`0x00000001`, Initial `0b00`) from QUIC v2 (`0x6b3343cf`, Initial `0b01` vs Retry `0b00`), derives `"client in"` keys with RFC 9001/9369 salts and `"tls13 "` labels, removes 5-byte AES-128-ECB header protection, decrypts via AES-128-GCM using header-unprotected AAD, reassembles OOO `CRYPTO` chunks (`<= 2,000` flows, `16 KiB` cap), and dispatches `parse_tls_bare_handshake_from_stream` -> `PqcAuditor::on_quic_client_hello` (`Pending` passive posture + `Ja4Protocol::Quic`).
+  - `IpEnricher`: zero-network embedded IANA TCP/UDP service name lookup plus optional local `maxminddb::Reader` `.mmdb` lookup with bounded `10,000`-IP cache.
+  - `TcpReassembler` records outbound-only RFC 6298 EWMA RTT (`srtt_ns`), sample variance (`rtt_jitter_ns`) authenticated from client `SYN`, verified `local_ips`, or port heuristics, non-anomalous 0-byte/1-byte TCP Keep-Alive probes + one-shot peer ACK replies (`[KEEP-ALIVE]`), zero-window stalls, and contiguous in-order payload bytes captured prior to `consume()` for bidirectional `Follow Stream`.
 
 ### 3.3 Detection, Deduplication & Beaconing (`src/detect/`)
 - `Config` / `RulesConfig` (`src/config.rs`): deserialized from `rules.toml` (thresholds, cooldown `30s`, `beacon.confidence_divisor = 12.0` default so 12 connections at `10s ± 10%` jitter clear `>= 0.75` and match Milestone 3 Test 4 while remaining configurable to `16.0`, watchlists, sensitive PQC domains, baseline learning window, webhook URL/min severity).
@@ -115,7 +120,7 @@
 - `BeaconTracker` (`src/detect/beacon.rs`):
   - Tracks outbound payload bursts per `(src_ip, dst_ip, dst_port)` (rolling window of `32` events, max `5,000` tuples with LRU eviction).
   - Groups sub-second handshake+request bursts per 4-tuple so single HTTPS connections yield 1 timing sample per connection while persistent keep-alive requests >= 1.5s apart yield distinct samples.
-  - Evaluates when `samples >= 8` and elapsed span `>= 30s` (ignoring `mu_t < 2.0s` and allowlisted targets):
+  - Evaluates when `samples >= 8` and elapsed span `>= 30s` (ignoring `mu_t < 2.0s`, allowlisted targets, multicast, broadcast, unspecified IPs, and LAN discovery/media ports `1900`, `5353`, `8008`, `8009`):
     - `timing_score = clamp(1.0 - (cv_t / 0.35), 0.0, 1.0)`
     - `size_score = clamp(1.0 - (cv_s / 0.30), 0.0, 1.0)`
     - `count_confidence = clamp((samples as f64) / confidence_divisor, 0.0, 1.0)` (default `12.0`, configurable)
@@ -126,14 +131,17 @@
   - Within `cooldown_secs` (`30s` in packet time), increments `hit_count` and updates `last_seen` on the active alert without emitting a duplicate alert or duplicate evidence slice.
 
 ### 3.4 Incident Correlation, Black Box Slicer & Storyboard (`src/incident/`)
-- `CorrelationHub` (`src/incident/mod.rs`):
-  - Bounded `dns_cache` (`10,000` IP -> recent domain resolutions), `tls_cache` (`10,000` 4-tuple/endpoint -> SNI, JA4, PQC status, HRR flag), `flow_stats` (`10,000` bidirectional/directed flow byte & packet counters).
+- `CorrelationHub` (`src/incident/mod.rs`) & `NetworkTopology` (`src/incident/topology.rs`):
+  - Bounded IP-exact `dns_cache` (`10,000` IP -> recent domain resolutions with CNAME chaining, no cross-flow `last_dns` bleed), `tls_cache` (`10,000` 4-tuple/endpoint -> SNI, JA4, PQC status, HRR flag), `flow_stats` (`10,000` bidirectional/directed flow byte & packet counters), and process attribution strictly checked against verified local host IPs.
+  - `NetworkTopology` aggregates all L2/L3/L4/L7 traffic into bounded graphs (`MAX_TOPOLOGY_NODES = 256`, `MAX_TOPOLOGY_EDGES = 512` with idle eviction), explicit `TrafficRole` (`Source`, `Destination`, `Both`, `Gateway`), passive `DeviceCategory` (`OUI`, local NIC, streaming SNI/ports isolated off `SRC`), directed interaction edges, and clustered Graphviz DOT output (`cluster_sources`, `cluster_gateway`, `cluster_destinations`).
 - `StoryboardBuilder` (`src/incident/storyboard.rs`):
   - Joins `process` (optional; `None` in Milestones 1-3 / replay) -> `dns_query` -> `tls_session` -> `flow_stats` -> `beacon_score` -> `alert` -> `evidence_pcap` into `IncidentStoryboard` + deterministic 1-line summary.
 - `EvidenceSlicer` (`src/incident/slicer.rs`):
   - Triggered on **new** (non-deduplicated) alerts with `severity >= WARN`.
   - Snapshots `RingBuffer` packets over `[trigger_ts - pre_trigger_ns, trigger_ts]` (`30s`) matching `(src_ip, dst_ip)` or ARP/DNS involving `src_ip`.
-  - Opens a pending slice collecting post-trigger matching packets for `post_trigger_ns` (`10s` of packet timestamps), then writes `evidence/alert_<id>_<rule_id>.pcap` via `pcap-file` (`PcapWriter`) and emits a `SinkCommand::UpdateEvidencePath` so SQLite and Storyboard persist the finalized `.pcap` path. Remaining open slices flush cleanly at end of capture/replay.
+  - Opens a pending slice collecting post-trigger matching packets for `post_trigger_ns` (`10s` of packet timestamps), then writes `evidence/alert_<id>_<rule_id>.pcap` (or `PcapNgWriter` `.pcapng` with per-`LinkType` IDBs when mixed interfaces are present) and emits a `SinkCommand::UpdateEvidencePath` so SQLite and Storyboard persist the finalized evidence path. Remaining open slices flush cleanly at end of capture/replay; `export_packets_slice(...)` handles immediate on-demand UI exports.
+- `StreamTranscript`, `SwimlaneEvent`, & DOT Export (`src/incident/mod.rs`, `src/incident/storyboard.rs`):
+  - Captures bounded bidirectional payloads (`MAX_TRANSCRIPT_SESSIONS = 2,000`, `64 KiB` per session) and ordered `SwimlaneEvent`s (`128` per session), and renders strictly escaped Graphviz `digraph` definitions (`to_dot()`).
 
 ### 3.5 Storage Sinks (`src/storage/`)
 - `AlertSink` / `SinkCommand` (`src/storage/mod.rs`)
@@ -157,6 +165,11 @@
 | `RuleEngine` Scan / Flood / ARP Maps | `10,000` tracked sources/IPs | Time-window expiry + bounded LRU eviction at cap |
 | `AlertEngine` Dedup Table | `10,000` active keys | Expiry after `cooldown_secs` + oldest eviction at cap |
 | `CorrelationHub` DNS / TLS / Flow Caches | `10,000` entries each | FIFO/LRU bounded eviction |
+| `NetworkTopology` Full-Scope Graph | `256` nodes, `512` edges | Deterministic oldest-idle eviction across L2/L3/L4 traffic |
+| `CorrelationHub` Stream Transcripts & Swimlanes | `2,000` sessions, `64 KiB` / `128` events | Bounded LRU eviction + per-session hard caps |
+| `QuicInitialTracker` CRYPTO State | `2,000` flows, `16 KiB` / flow | LRU eviction + per-flow `CRYPTO` ceiling |
+| `IpEnricher` GeoIP/ASN Cache | `10,000` IPs | Bounded FIFO eviction (`O(1)` lookup on steady traffic) |
+| Localhost `--web` HTTP/SSE Clients | `16` concurrent connections | `tokio::sync::Semaphore(16)` returning HTTP `503` on excess |
 | `EvidenceSlicer` Pending Slices | `64` concurrent open slices | Bounded queue; finalizes expired or oldest slice if saturated |
 | Analyzer -> Storage Channel | `4,096` commands | Bounded channel; drops non-critical metrics on extreme overload, flushes every `500ms` |
 
@@ -171,24 +184,13 @@ All modules under `src/capture/` and `src/decode/` strictly enforce:
 
 ---
 
-## 6. Future Milestone 4 Extension Points (Process Attribution & TUI)
-> Note: `src/attribution/` and `src/ui/` are intentionally omitted until Milestone 4 so Milestones 1–3 carry zero unused scaffolding or `dead_code` warnings.
-
-### Drop-In `ProcessAttributor` Trait & `EbpfAttributor` Path
-```rust
-pub enum L4Proto { Tcp, Udp }
-
-pub struct ProcessInfo {
-    pub pid: u32,
-    pub uid: u32,
-    pub comm: String,
-    pub exe_path: Option<String>,
-    pub cmdline: Option<String>,
-}
-
-pub trait ProcessAttributor: Send + Sync {
-    fn resolve(&self, proto: L4Proto, local_ip: IpAddr, local_port: u16) -> Option<ProcessInfo>;
-}
-```
-- **Milestone 4 (`ProcfsAttributor`)**: Parses `/proc/net/{tcp,tcp6,udp,udp6}` to map `(local_ip, local_port) -> socket_inode`, then resolves `socket:[inode]` across `/proc/<pid>/fd/*` with a `2s` TTL cache. Returns `None` gracefully in offline mode or when lacking permissions.
-- **Future `EbpfAttributor` Drop-In**: Because callers (`CorrelationHub`, `StoryboardBuilder`, and TUI `Flows` tab) depend exclusively on `&dyn ProcessAttributor` (returning `Option<ProcessInfo>`), a future `EbpfAttributor` attaching kprobes/sock_ops (`tcp_v4_connect`, `udp_sendmsg`, `inet_sock_set_state`) and writing `(proto, local_ip, local_port) -> (pid, uid, comm)` into a pinned BPF hash map can implement `ProcessAttributor::resolve(...)` and replace `ProcfsAttributor` at startup in `main.rs` without modifying a single line in `decode/`, `detect/`, `incident/`, or `ui/`.
+## 6. Cross-Platform Process Attribution, Interactive TUI & Diagnostics (`v0.2.0`)
+- **`ProcessAttributor` (`src/attribution/`):**
+  - `ProcfsAttributor` (`#[cfg(target_os = "linux")]`): parses `/proc/net/{tcp,tcp6,udp,udp6}` and `/proc/<pid>/fd/*` with a `2s` TTL cache.
+  - `MacosAttributor` (`#[cfg(target_os = "macos")]`): parses `lsof -nP -iTCP -iUDP -F pcuTPn` + `libc::proc_pidpath` with a `2s` TTL cache.
+  - `WindowsAttributor` (`#[cfg(target_os = "windows")]`): parses `GetExtendedTcpTable` / `GetExtendedUdpTable` binary tables + `QueryFullProcessImageNameW` with a `2s` TTL cache.
+  - Shared pure-Rust table/endpoint parsers compile and run unit tests across all host targets; `NoopAttributor` is strictly used for offline replay and permission-denied fallbacks.
+- **Interactive UI (`src/ui/`) & Diagnostics (`src/doctor.rs`):**
+  - `InterfacePicker` (`src/ui/picker.rs`): zero-arg TUI adapter chooser with passive `/sys/class/net` RX sparklines (plus `--no-default-features` offline help screen).
+  - `AppState` & `views.rs`: modal `UiMode` (`InterfacePicker`, `Dashboard` with 6 tabs including `6 Network Map`, `Inspector(Tree | Graph | Travel | Stream)`) with panic-safe `TerminalGuard` (raw mode + alternate screen + mouse capture + panic hook), Unicode-connector field tree with expandable TCP bit flags, wire-accurate `ByteSpan` highlighting, auto-clearing status banners, input-focus hotkey isolation, and localhost embedded HTTP + SSE `WebServerHandle` (`127.0.0.1:7878`, serving `/`, `/api/snapshot.json`, `/api/topology.dot`, and `/events` in both TUI and `--headless`).
+  - `pktwatch doctor`: checks OS capture permissions (`CapEff` bitmask on Linux without spawning `getcap`, `/dev/bpf*` on macOS, Npcap DLL guard on Windows), `dot -V`, and configured `.mmdb` paths.

@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::decode::DecodeError;
+use crate::decode::{ByteSpan, DecodeError};
 
 const MAX_DNS_POINTER_JUMPS: usize = 16;
 const MAX_DNS_NAME_LEN: usize = 255;
@@ -35,6 +35,7 @@ pub struct DnsQuestion {
     pub name: String,
     pub qtype: DnsRecordType,
     pub qclass: u16,
+    pub span: Option<ByteSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub struct DnsAnswer {
     pub rclass: u16,
     pub ttl: u32,
     pub rdata: DnsRdata,
+    pub span: Option<ByteSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,11 +162,13 @@ fn parse_dns_name(msg: &[u8], start_offset: usize) -> Result<(String, usize), De
                     .ok_or(DecodeError::MalformedHeader(
                         "DNS label length overflow".to_string(),
                     ))?;
-            let label_bytes = msg.get(label_start..label_end).ok_or(DecodeError::Truncated {
-                layer: "DNS label",
-                needed: label_end,
-                actual: msg.len(),
-            })?;
+            let label_bytes = msg
+                .get(label_start..label_end)
+                .ok_or(DecodeError::Truncated {
+                    layer: "DNS label",
+                    needed: label_end,
+                    actual: msg.len(),
+                })?;
             total_len = total_len.saturating_add(label_len).saturating_add(1);
             if total_len > MAX_DNS_NAME_LEN {
                 return Err(DecodeError::MalformedHeader(
@@ -208,6 +212,7 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
     let mut questions = Vec::with_capacity(max_questions);
 
     for _ in 0..qdcount {
+        let q_start = offset;
         let (name, next_off) = parse_dns_name(data, offset)?;
         let qtype_raw = read_u16(data, next_off)?;
         let qclass = read_u16(data, next_off.saturating_add(2))?;
@@ -216,6 +221,7 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
             name,
             qtype: DnsRecordType::from_u16(qtype_raw),
             qclass,
+            span: Some(ByteSpan::new(q_start, offset.saturating_sub(q_start))),
         });
     }
 
@@ -226,6 +232,7 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
         if offset >= data.len() {
             break;
         }
+        let a_start = offset;
         let (name, next_off) = parse_dns_name(data, offset)?;
         let rtype_raw = read_u16(data, next_off)?;
         let rclass = read_u16(data, next_off.saturating_add(2))?;
@@ -234,12 +241,16 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
         let rdata_start = next_off.saturating_add(10);
         let rdata_end = rdata_start
             .checked_add(rdlength)
-            .ok_or(DecodeError::MalformedHeader("DNS rdlength overflow".to_string()))?;
-        let rdata_slice = data.get(rdata_start..rdata_end).ok_or(DecodeError::Truncated {
-            layer: "DNS rdata",
-            needed: rdata_end,
-            actual: data.len(),
-        })?;
+            .ok_or(DecodeError::MalformedHeader(
+                "DNS rdlength overflow".to_string(),
+            ))?;
+        let rdata_slice = data
+            .get(rdata_start..rdata_end)
+            .ok_or(DecodeError::Truncated {
+                layer: "DNS rdata",
+                needed: rdata_end,
+                actual: data.len(),
+            })?;
 
         let rtype = DnsRecordType::from_u16(rtype_raw);
         let rdata = match rtype {
@@ -265,11 +276,12 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
                 let mut strings = Vec::new();
                 let mut pos = 0usize;
                 while pos < rdata_slice.len() {
-                    let slen = usize::from(*rdata_slice.get(pos).ok_or(DecodeError::Truncated {
-                        layer: "DNS TXT",
-                        needed: pos.saturating_add(1),
-                        actual: rdata_slice.len(),
-                    })?);
+                    let slen =
+                        usize::from(*rdata_slice.get(pos).ok_or(DecodeError::Truncated {
+                            layer: "DNS TXT",
+                            needed: pos.saturating_add(1),
+                            actual: rdata_slice.len(),
+                        })?);
                     let s_start = pos.saturating_add(1);
                     let s_end = s_start.saturating_add(slen);
                     let txt_bytes =
@@ -295,6 +307,7 @@ pub fn parse_dns_message(data: &[u8]) -> Result<DnsMessage, DecodeError> {
             rclass,
             ttl,
             rdata,
+            span: Some(ByteSpan::new(a_start, rdata_end.saturating_sub(a_start))),
         });
     }
 

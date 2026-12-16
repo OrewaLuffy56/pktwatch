@@ -3,6 +3,7 @@ pub mod capture;
 pub mod config;
 pub mod decode;
 pub mod detect;
+pub mod doctor;
 pub mod incident;
 pub mod storage;
 pub mod ui;
@@ -13,7 +14,7 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Sender};
@@ -30,12 +31,13 @@ use config::{Config, DisplayFilter, Severity};
 use decode::analyzer::{PacketAnalysis, ProtocolAnalyzer};
 use decode::pqc::{named_group_name, PqcAuditStatus, PqcAuditor, TlsFlowAudit};
 use decode::tcp_reassembly::{ReassemblerConfig, ReassemblyStats};
-use decode::{dissect_packet, DecodedPacket, DecodeError, NetworkInfo};
+use decode::{dissect_packet, DecodeError, DecodedPacket, NetworkInfo};
 use detect::{AlertEngine, AlertEvent};
 use incident::slicer::{CompletedSlice, EvidenceSlicer};
 use incident::storyboard::IncidentStoryboard;
 use incident::CorrelationHub;
 use storage::{AlertRecord, SinkCommand, StorageDispatcher, StorageWriterConfig};
+use ui::web::WebServerHandle;
 use ui::{
     build_packet_row, BeaconSnapshotRow, PacketRowSnapshot, UiSnapshot, UiTlsSession,
     MAX_UI_ALERTS, MAX_UI_BEACONS, MAX_UI_FLOWS, MAX_UI_PACKETS, MAX_UI_TLS_SESSIONS,
@@ -155,10 +157,11 @@ pub fn replay_pcap_with_protocol_analysis(
     let mut analyzer = ProtocolAnalyzer::new(ReassemblerConfig::default());
     let mut analyses = Vec::new();
 
-    let pipeline = run_source_pipeline(source, PipelineConfig::default(), stop, |_raw, decoded| {
-        let analysis = analyzer.process_packet(decoded.clone());
-        analyses.push(analysis);
-    })?;
+    let pipeline =
+        run_source_pipeline(source, PipelineConfig::default(), stop, |_raw, decoded| {
+            let analysis = analyzer.process_packet(decoded.clone());
+            analyses.push(analysis);
+        })?;
 
     let tls_sessions = analyzer.pqc_auditor.sessions().cloned().collect();
     let reassembly_stats = analyzer.reassembler.stats();
@@ -185,6 +188,10 @@ pub struct FullAnalysisOptions {
     pub source_label: Option<String>,
     pub attributor: Option<Arc<dyn ProcessAttributor>>,
     pub backpressure_policy: BackpressurePolicy,
+    pub enable_active_probes: bool,
+    pub web_enabled: bool,
+    pub web_port: u16,
+    pub mmdb_paths: Vec<PathBuf>,
 }
 
 impl fmt::Debug for FullAnalysisOptions {
@@ -200,6 +207,10 @@ impl fmt::Debug for FullAnalysisOptions {
             .field("source_label", &self.source_label)
             .field("has_custom_attributor", &self.attributor.is_some())
             .field("backpressure_policy", &self.backpressure_policy)
+            .field("enable_active_probes", &self.enable_active_probes)
+            .field("web_enabled", &self.web_enabled)
+            .field("web_port", &self.web_port)
+            .field("mmdb_paths", &self.mmdb_paths)
             .finish()
     }
 }
@@ -219,6 +230,10 @@ impl Default for FullAnalysisOptions {
             source_label: None,
             attributor: None,
             backpressure_policy: BackpressurePolicy::Block,
+            enable_active_probes: false,
+            web_enabled: false,
+            web_port: 7878,
+            mmdb_paths: Vec::new(),
         }
     }
 }
@@ -378,6 +393,7 @@ fn build_ui_snapshot(
     source_label: &str,
     is_live: bool,
     capture_finished: bool,
+    web_url: Option<String>,
     stats: &CaptureStats,
     decoded_packets: u64,
     decode_errors: u64,
@@ -422,6 +438,10 @@ fn build_ui_snapshot(
         })
         .collect();
 
+    let flows = correlation.top_flows(MAX_UI_FLOWS);
+    let flow_traces = correlation.traces_for_flows(&flows);
+    let topology = correlation.topology_snapshot();
+
     UiSnapshot {
         source_label: source_label.to_string(),
         is_live,
@@ -436,11 +456,14 @@ fn build_ui_snapshot(
         current_pps,
         packets: ui_packets.iter().cloned().collect(),
         alerts,
-        flows: correlation.top_flows(MAX_UI_FLOWS),
+        flows,
         tls_sessions,
         pqc_summary,
         hrr_downgrade_count,
         beacons,
+        flow_traces,
+        topology,
+        web_url,
     }
 }
 
@@ -458,6 +481,16 @@ pub fn run_full_source_pipeline_with_ui(
     stop: Arc<AtomicBool>,
     ui_tx: Option<Sender<UiSnapshot>>,
 ) -> Result<FullPipelineReport, PipelineError> {
+    run_full_source_pipeline_internal(source, options, stop, ui_tx, None)
+}
+
+fn run_full_source_pipeline_internal(
+    source: Box<dyn PacketSource>,
+    options: FullAnalysisOptions,
+    stop: Arc<AtomicBool>,
+    ui_tx: Option<Sender<UiSnapshot>>,
+    shared_ring: Option<Arc<Mutex<RingBuffer>>>,
+) -> Result<FullPipelineReport, PipelineError> {
     let (tx, rx) = bounded::<RawPacket>(PACKET_CHANNEL_CAPACITY);
     let stats = Arc::new(CaptureStats::new());
     let attributor = options
@@ -472,11 +505,29 @@ pub fn run_full_source_pipeline_with_ui(
         }
     });
 
+    let web_handle = if options.web_enabled {
+        let init_snap = UiSnapshot {
+            source_label: source_label.clone(),
+            is_live: options.is_live,
+            ..UiSnapshot::default()
+        };
+        let init_json = serde_json::to_string(&init_snap).unwrap_or_else(|_| "{}".to_string());
+        let h = WebServerHandle::start(options.web_port, init_json, Arc::clone(&stop))?;
+        if ui_tx.is_none() {
+            eprintln!("Web dashboard listening at http://{}", h.addr);
+        }
+        Some(h)
+    } else {
+        None
+    };
+    let web_url = web_handle.as_ref().map(|h| h.addr.to_string());
+    let emit_snapshots = ui_tx.is_some() || web_handle.is_some();
+
     let handle = spawn_capture_thread(
         source,
         tx,
         Arc::clone(&stats),
-        stop,
+        Arc::clone(&stop),
         options.backpressure_policy,
     );
 
@@ -491,9 +542,18 @@ pub fn run_full_source_pipeline_with_ui(
     let ring_age_ns = i64::try_from(options.config.slicer.ring_max_age_secs)
         .unwrap_or(60)
         .saturating_mul(1_000_000_000);
-    let mut ring = RingBuffer::new(ring_age_ns, options.config.slicer.ring_max_bytes);
+    let mut local_ring = if shared_ring.is_none() {
+        Some(RingBuffer::new(
+            ring_age_ns,
+            options.config.slicer.ring_max_bytes,
+        ))
+    } else {
+        None
+    };
     let mut proto_analyzer = ProtocolAnalyzer::new(ReassemblerConfig::default());
-    let mut correlation = CorrelationHub::new();
+    let mut correlation = CorrelationHub::with_mmdb_paths(&options.mmdb_paths);
+    correlation.set_live_os_hints(options.is_live);
+    proto_analyzer.set_local_ips(correlation.local_ips().iter().copied());
     let mut alert_engine = AlertEngine::new(options.config.clone(), options.is_live);
     let mut slicer = EvidenceSlicer::new(options.evidence_dir.clone(), &options.config.slicer);
 
@@ -515,7 +575,13 @@ pub fn run_full_source_pipeline_with_ui(
 
     for raw in rx.iter() {
         stats.processed_packets.fetch_add(1, Ordering::Relaxed);
-        ring.push(raw.clone());
+        if let Some(sr) = &shared_ring {
+            if let Ok(mut guard) = sr.lock() {
+                guard.push(raw.clone());
+            }
+        } else if let Some(lr) = &mut local_ring {
+            lr.push(raw.clone());
+        }
 
         let decoded = match dissect_packet(&raw) {
             Ok(d) => {
@@ -547,20 +613,25 @@ pub fn run_full_source_pipeline_with_ui(
         }
 
         let correlated_domain = match &analysis.decoded.network {
-            Some(NetworkInfo::Ip {
-                src_ip, dst_ip, ..
-            }) => correlation.lookup_domain(*src_ip, *dst_ip),
+            Some(NetworkInfo::Ip { src_ip, dst_ip, .. }) => {
+                correlation.lookup_domain(*src_ip, *dst_ip)
+            }
             _ => None,
         };
 
-        let alert_events =
-            alert_engine.process_packet(&analysis, correlated_domain.as_deref());
+        let alert_events = alert_engine.process_packet(&analysis, correlated_domain.as_deref());
         let mut had_new_alert = false;
 
         for ev in alert_events {
             match ev {
                 AlertEvent::New(active) => {
                     had_new_alert = true;
+                    correlation.record_topology_alert(
+                        active.candidate.src_ip,
+                        active.candidate.dst_ip,
+                        active.candidate.severity,
+                        true,
+                    );
                     if let Some(eval) = &active.candidate.beacon_eval {
                         correlation.record_beacon(eval);
                     }
@@ -595,14 +666,18 @@ pub fn run_full_source_pipeline_with_ui(
                     alert_order.push(alert_id);
 
                     if need_slice {
-                        let evicted_slices = slicer.trigger(
-                            alert_id,
-                            &rule_id,
-                            src_ip,
-                            dst_ip,
-                            trigger_ts,
-                            &ring,
-                        );
+                        let evicted_slices = if let Some(sr) = &shared_ring {
+                            if let Ok(guard) = sr.lock() {
+                                slicer
+                                    .trigger(alert_id, &rule_id, src_ip, dst_ip, trigger_ts, &guard)
+                            } else {
+                                Vec::new()
+                            }
+                        } else if let Some(lr) = &local_ring {
+                            slicer.trigger(alert_id, &rule_id, src_ip, dst_ip, trigger_ts, lr)
+                        } else {
+                            Vec::new()
+                        };
                         attach_completed_slices(
                             evicted_slices,
                             &mut storyboards,
@@ -623,6 +698,7 @@ pub fn run_full_source_pipeline_with_ui(
                         correlation.record_beacon(eval);
                     }
                     if let Some(sb) = storyboards.get_mut(&alert_id) {
+                        correlation.record_topology_alert(sb.src_ip, sb.dst_ip, severity, false);
                         sb.severity = severity;
                         sb.hit_count = hit_count;
                         sb.last_seen_ns = last_seen_ns;
@@ -646,7 +722,7 @@ pub fn run_full_source_pipeline_with_ui(
             }
         }
 
-        if let Some(tx_ui) = &ui_tx {
+        if emit_snapshots {
             let base_ts = *base_ts_ns.get_or_insert(raw.timestamp_ns);
             if ui_packets.len() >= MAX_UI_PACKETS {
                 ui_packets.pop_front();
@@ -673,6 +749,7 @@ pub fn run_full_source_pipeline_with_ui(
                     &source_label,
                     options.is_live,
                     false,
+                    web_url.clone(),
                     &stats,
                     decoded_packets,
                     decode_errors,
@@ -685,7 +762,14 @@ pub fn run_full_source_pipeline_with_ui(
                     &proto_analyzer,
                     &alert_engine,
                 );
-                let _ = tx_ui.try_send(ui_snap);
+                if let Some(web) = &web_handle {
+                    if let Ok(json) = serde_json::to_string(&ui_snap) {
+                        web.publish_snapshot(json, ui_snap.topology.to_dot());
+                    }
+                }
+                if let Some(tx_ui) = &ui_tx {
+                    let _ = tx_ui.try_send(ui_snap);
+                }
                 last_ui_emit = Instant::now();
             }
         }
@@ -713,7 +797,7 @@ pub fn run_full_source_pipeline_with_ui(
     let storage_committed_ops = storage.committed_ops.load(Ordering::Relaxed);
     storage.shutdown();
 
-    if let Some(tx_ui) = &ui_tx {
+    if emit_snapshots {
         if pps_bucket_count > 0 || pps_history.is_empty() {
             if pps_history.len() >= PPS_HISTORY_LEN {
                 pps_history.pop_front();
@@ -725,6 +809,7 @@ pub fn run_full_source_pipeline_with_ui(
             &source_label,
             options.is_live,
             true,
+            web_url,
             &stats,
             decoded_packets,
             decode_errors,
@@ -737,8 +822,16 @@ pub fn run_full_source_pipeline_with_ui(
             &proto_analyzer,
             &alert_engine,
         );
-        let _ = tx_ui.send_timeout(final_snap, Duration::from_millis(500));
+        if let Some(web) = &web_handle {
+            if let Ok(json) = serde_json::to_string(&final_snap) {
+                web.publish_snapshot(json, final_snap.topology.to_dot());
+            }
+        }
+        if let Some(tx_ui) = &ui_tx {
+            let _ = tx_ui.send_timeout(final_snap, Duration::from_millis(500));
+        }
     }
+    drop(web_handle);
 
     let alerts: Vec<IncidentStoryboard> = alert_order
         .into_iter()
@@ -798,13 +891,40 @@ pub fn run_tui_pipeline(
         .zip(options.display_filter.clone())
         .map(|(expr, df)| (expr.clone(), df));
 
+    let ring_age_ns = i64::try_from(options.config.slicer.ring_max_age_secs)
+        .unwrap_or(60)
+        .saturating_mul(1_000_000_000);
+    let shared_ring = Arc::new(Mutex::new(RingBuffer::new(
+        ring_age_ns,
+        options.config.slicer.ring_max_bytes,
+    )));
+    let evidence_dir = options.evidence_dir.clone();
+    let enable_active_probes = options.enable_active_probes;
+
     let analyzer_stop = Arc::clone(&stop);
+    let analyzer_ring = Arc::clone(&shared_ring);
     let analyzer_handle = std::thread::Builder::new()
         .name("pktwatch-analyzer".to_string())
-        .spawn(move || run_full_source_pipeline_with_ui(source, options, analyzer_stop, Some(ui_tx)))
+        .spawn(move || {
+            run_full_source_pipeline_internal(
+                source,
+                options,
+                analyzer_stop,
+                Some(ui_tx),
+                Some(analyzer_ring),
+            )
+        })
         .map_err(PipelineError::Io)?;
 
-    let ui_res = ui::run_tui_event_loop(ui_rx, initial_snapshot, initial_filter, Arc::clone(&stop));
+    let ui_res = ui::run_tui_event_loop(
+        ui_rx,
+        initial_snapshot,
+        initial_filter,
+        evidence_dir,
+        enable_active_probes,
+        Some(shared_ring),
+        Arc::clone(&stop),
+    );
     stop.store(true, Ordering::Relaxed);
 
     let pipeline_res = analyzer_handle

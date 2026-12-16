@@ -185,9 +185,7 @@ pub fn parse_http_stream(buf: &[u8]) -> HttpParseResult {
         }
     }
 
-    let consumed_bytes = header_end
-        .saturating_add(content_length)
-        .min(buf.len());
+    let consumed_bytes = header_end.saturating_add(content_length).min(buf.len());
 
     HttpParseResult::Complete {
         message: HttpMessage {

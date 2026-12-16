@@ -1,6 +1,6 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +185,12 @@ impl Default for StorageConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct EnrichConfig {
+    pub mmdb_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub thresholds: ThresholdConfig,
     pub beacon: BeaconConfig,
@@ -193,6 +199,7 @@ pub struct Config {
     pub watchlist: WatchlistConfig,
     pub pqc: PqcPolicyConfig,
     pub storage: StorageConfig,
+    pub enrich: EnrichConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -220,7 +227,7 @@ pub enum FilterExpr {
     Ja4(String),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PacketFilterTarget {
     pub src_ip: Option<IpAddr>,
     pub dst_ip: Option<IpAddr>,

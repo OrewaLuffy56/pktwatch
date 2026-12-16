@@ -27,9 +27,7 @@ use pktwatch::config::{Config, DisplayFilter, Severity};
 use pktwatch::decode::analyzer::AppEvent;
 use pktwatch::decode::dns::{parse_dns_message, DnsRdata};
 use pktwatch::decode::http::{AuthScheme, HttpKind};
-use pktwatch::decode::pqc::{
-    PqcAuditStatus, GROUP_X25519_KYBER768_DRAFT00, GROUP_X25519_MLKEM768,
-};
+use pktwatch::decode::pqc::{PqcAuditStatus, GROUP_X25519_KYBER768_DRAFT00, GROUP_X25519_MLKEM768};
 use pktwatch::decode::tcp_reassembly::{FlowKey, ReassemblerConfig, TcpReassembler};
 use pktwatch::decode::tls::HELLO_RETRY_REQUEST_RANDOM;
 use pktwatch::decode::{dissect_packet, L4Proto, NetworkInfo, TcpFlags, TcpMeta, TransportInfo};
@@ -59,6 +57,7 @@ fn ring_buffer_evicts_by_age_and_bytes() {
             link_type: LinkType::Ethernet,
             orig_len: 100,
             data: vec![0xAA; 100],
+            interface: None,
         }));
     }
     // newest = 20s, max_age = 10s -> keeps ts in [10s, 15s, 20s] = 3 packets
@@ -74,6 +73,7 @@ fn ring_buffer_evicts_by_age_and_bytes() {
             link_type: LinkType::Ethernet,
             orig_len: 100,
             data: vec![0xBB; 100],
+            interface: None,
         }));
     }
     assert_eq!(rb_bytes.len(), 2);
@@ -86,6 +86,7 @@ fn ring_buffer_evicts_by_age_and_bytes() {
         link_type: LinkType::Ethernet,
         orig_len: 300,
         data: vec![0xCC; 300],
+        interface: None,
     }));
     assert_eq!(rb_bytes.len(), 2);
     assert_eq!(rb_bytes.current_bytes(), 200);
@@ -119,6 +120,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::Ethernet,
         orig_len: eth_vlan.len() as u32,
         data: eth_vlan,
+        interface: None,
     })
     .expect("vlan frame should decode");
     assert_eq!(dec_vlan.vlan_ids, vec![42]);
@@ -136,6 +138,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::LinuxSll,
         orig_len: sll.len() as u32,
         data: sll,
+        interface: None,
     })
     .expect("sll frame should decode");
     assert_eq!(dec_sll.src_mac, Some(src_mac));
@@ -157,6 +160,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::LinuxSll2,
         orig_len: sll2.len() as u32,
         data: sll2,
+        interface: None,
     })
     .expect("sll2 frame should decode");
     assert!(matches!(
@@ -171,6 +175,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::RawIp,
         orig_len: ipv4_tcp.len() as u32,
         data: ipv4_tcp.clone(),
+        interface: None,
     })
     .expect("raw ip frame should decode");
     assert!(matches!(
@@ -190,6 +195,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
         link_type: LinkType::Ethernet,
         orig_len: eth_arp.len() as u32,
         data: eth_arp.clone(),
+        interface: None,
     })
     .expect("arp should decode");
     assert!(matches!(
@@ -213,6 +219,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
                 link_type: lt,
                 orig_len: cut as u32,
                 data: truncated,
+                interface: None,
             });
         }
     }
@@ -224,6 +231,7 @@ fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
             link_type: LinkType::Ethernet,
             orig_len: cut as u32,
             data: eth_arp[..cut].to_vec(),
+            interface: None,
         });
     }
 }
@@ -249,6 +257,7 @@ impl PacketSource for BurstPacketSource {
             link_type: LinkType::Ethernet,
             orig_len: self.sample.len() as u32,
             data: self.sample.clone(),
+            interface: None,
         }))
     }
 }
@@ -271,7 +280,10 @@ fn pipeline_offline_replay_and_backpressure_dropped_counter() {
     write_pcap_file(
         &pcap_path,
         DataLink::ETHERNET,
-        &[(1_000_000_000, frame.clone()), (2_000_000_000, frame.clone())],
+        &[
+            (1_000_000_000, frame.clone()),
+            (2_000_000_000, frame.clone()),
+        ],
     );
 
     let report = replay_pcap_summary(&pcap_path).expect("replay summary");
@@ -342,7 +354,8 @@ fn pcapng_reader_and_ring_snapshot_window() {
             .expect("write epb");
     }
 
-    let mut source = OfflinePcapSource::from_seekable_reader(Cursor::new(ng_bytes)).expect("pcapng");
+    let mut source =
+        OfflinePcapSource::from_seekable_reader(Cursor::new(ng_bytes)).expect("pcapng");
     let pkt = source
         .next_packet()
         .expect("next")
@@ -772,13 +785,23 @@ fn m2_tcp_ooo_retrans_dupack_dns_http_and_malformed_safety() {
         [1; 6],
         [2; 6],
         0x0800,
-        &build_ipv4_packet(client_ip, Ipv4Addr::new(8, 8, 8, 8), 17, &build_udp_datagram(40001, 53, &dns_q)),
+        &build_ipv4_packet(
+            client_ip,
+            Ipv4Addr::new(8, 8, 8, 8),
+            17,
+            &build_udp_datagram(40001, 53, &dns_q),
+        ),
     );
     let udp_r = build_ethernet_frame(
         [2; 6],
         [1; 6],
         0x0800,
-        &build_ipv4_packet(Ipv4Addr::new(8, 8, 8, 8), client_ip, 17, &build_udp_datagram(53, 40001, &dns_r)),
+        &build_ipv4_packet(
+            Ipv4Addr::new(8, 8, 8, 8),
+            client_ip,
+            17,
+            &build_udp_datagram(53, 40001, &dns_r),
+        ),
     );
 
     let dir = TempDir::new().expect("tempdir");
@@ -1029,13 +1052,20 @@ fn m3_20_port_syn_scan_deduplicated_and_writes_evidence_pcap() {
         .iter()
         .filter(|a| a.rule_id == "PORT_SCAN")
         .collect();
-    assert_eq!(scan_alerts.len(), 1, "expected 1 deduplicated PORT_SCAN alert");
+    assert_eq!(
+        scan_alerts.len(),
+        1,
+        "expected 1 deduplicated PORT_SCAN alert"
+    );
     let alert = scan_alerts[0];
     // Port 15 triggers hit_count=1; ports 16..=20 deduplicate -> hit_count=6
     assert_eq!(alert.hit_count, 6);
     assert_eq!(alert.severity, Severity::Warn);
 
-    let ev_path = alert.evidence_pcap.as_ref().expect("evidence path attached");
+    let ev_path = alert
+        .evidence_pcap
+        .as_ref()
+        .expect("evidence path attached");
     assert!(Path::new(ev_path).exists());
     let ev_meta = std::fs::metadata(ev_path).expect("evidence metadata");
     assert!(ev_meta.len() > 24, "evidence pcap must be non-empty");
@@ -1193,7 +1223,8 @@ fn m3_12_periodic_https_beacons_storyboard_with_dns_tls_ja4_pqc_evidence() {
         10_500_000_000,
         9_900_000_000,
     ];
-    let app_payload_lens: [usize; 12] = [238, 241, 240, 239, 242, 240, 237, 243, 240, 241, 239, 240];
+    let app_payload_lens: [usize; 12] =
+        [238, 241, 240, 239, 242, 240, 237, 243, 240, 241, 239, 240];
 
     let ch = build_tls_client_hello_record(&ClientHelloSpec {
         record_version: 0x0301,
@@ -1412,7 +1443,12 @@ fn m3_all_other_rules_filters_config_sqlite_batching_and_cli() {
     );
     frames.push((
         ts,
-        build_ethernet_frame([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01], [2; 6], 0x0800, &xmas_ip),
+        build_ethernet_frame(
+            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01],
+            [2; 6],
+            0x0800,
+            &xmas_ip,
+        ),
     ));
 
     // Null scan (flags = 0)
@@ -1442,7 +1478,12 @@ fn m3_all_other_rules_filters_config_sqlite_batching_and_cli() {
             [0, 1, 2, 3, 4, 5],
             [2; 6],
             0x0800,
-            &build_ipv4_packet(attacker, dns_srv, 17, &build_udp_datagram(45001, 53, &dns_q)),
+            &build_ipv4_packet(
+                attacker,
+                dns_srv,
+                17,
+                &build_udp_datagram(45001, 53, &dns_q),
+            ),
         ),
     ));
 
@@ -1790,8 +1831,14 @@ struct MockLiveAttributor {
 }
 
 impl ProcessAttributor for MockLiveAttributor {
-    fn resolve(&self, proto: AttrL4Proto, local_ip: IpAddr, local_port: u16) -> Option<ProcessInfo> {
-        if proto == AttrL4Proto::Tcp && local_ip == self.target_ip && local_port == self.target_port {
+    fn resolve(
+        &self,
+        proto: AttrL4Proto,
+        local_ip: IpAddr,
+        local_port: u16,
+    ) -> Option<ProcessInfo> {
+        if proto == AttrL4Proto::Tcp && local_ip == self.target_ip && local_port == self.target_port
+        {
             Some(ProcessInfo {
                 pid: 4182,
                 uid: 1000,
@@ -1812,7 +1859,8 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
     let client_ip = Ipv4Addr::new(10, 0, 2, 15);
     let server_ip = Ipv4Addr::new(93, 184, 216, 34);
 
-    let http_req = b"GET /secret HTTP/1.1\r\nHost: api.internal\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n";
+    let http_req =
+        b"GET /secret HTTP/1.1\r\nHost: api.internal\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n";
     let ch = build_tls_client_hello_record(&ClientHelloSpec {
         record_version: 0x0301,
         legacy_version: 0x0303,
@@ -2000,7 +2048,10 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
         .iter()
         .find(|a| a.rule_id == "CLEARTEXT_CRED")
         .expect("CLEARTEXT_CRED alert");
-    let proc = cred_alert.process.as_ref().expect("storyboard process attached");
+    let proc = cred_alert
+        .process
+        .as_ref()
+        .expect("storyboard process attached");
     assert_eq!(proc.pid, 4182);
     assert_eq!(proc.comm, "python3");
     assert!(cred_alert.summary_line.contains("PID 4182 (python3)"));
@@ -2031,12 +2082,13 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
     assert_eq!(tls_flow.rtt_ns, Some(5_000_000));
     assert_eq!(tls_flow.sni.as_deref(), Some("pqc.example.com"));
 
-    // Render pipeline-produced snapshot across all 5 tabs in TestBackend
+    // Render pipeline-produced snapshot across all 6 tabs in TestBackend
     let mut app = AppState::new(final_snap, None);
     for tab in Tab::ALL {
         app.active_tab = tab;
         let mut term = Terminal::new(TestBackend::new(160, 45)).expect("term");
-        term.draw(|f| render(f, &app)).expect("render live snapshot");
+        term.draw(|f| render(f, &mut app))
+            .expect("render live snapshot");
     }
 
     // 2. Offline replay uses NoopAttributor -> process MUST stay None
@@ -2054,4 +2106,2390 @@ fn m4_attribution_rtt_retrans_and_ui_snapshot_streaming() {
         .find(|a| a.rule_id == "CLEARTEXT_CRED")
         .expect("replay cred alert");
     assert!(replay_cred.process.is_none());
+}
+
+struct VecPacketSource {
+    link_type: LinkType,
+    packets: std::collections::VecDeque<RawPacket>,
+}
+
+impl PacketSource for VecPacketSource {
+    fn link_type(&self) -> LinkType {
+        self.link_type
+    }
+
+    fn next_packet(&mut self) -> Result<Option<RawPacket>, pktwatch::capture::CaptureError> {
+        Ok(self.packets.pop_front())
+    }
+}
+
+#[test]
+fn phase1_multi_interface_merge_monotonic_index_and_mixed_linktype_pcapng_slice() {
+    use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionOption;
+    use pktwatch::capture::MergedPacketSource;
+    use pktwatch::config::SlicerConfig;
+    use pktwatch::incident::slicer::EvidenceSlicer;
+
+    let client_ip = Ipv4Addr::new(10, 8, 0, 2);
+    let server_ip = Ipv4Addr::new(10, 8, 0, 1);
+
+    let eth_ip = build_ipv4_packet(
+        client_ip,
+        server_ip,
+        6,
+        &build_tcp_segment(
+            TcpOpts {
+                src_port: 40001,
+                dst_port: 80,
+                seq: 1,
+                ack: 0,
+                flags: 0x18,
+                window: 65535,
+            },
+            b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        ),
+    );
+    let eth_frame = build_ethernet_frame([1; 6], [2; 6], 0x0800, &eth_ip);
+
+    let raw_ip_pkt = build_ipv4_packet(
+        server_ip,
+        client_ip,
+        6,
+        &build_tcp_segment(
+            TcpOpts {
+                src_port: 80,
+                dst_port: 40001,
+                seq: 1,
+                ack: 33,
+                flags: 0x18,
+                window: 65535,
+            },
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ),
+    );
+
+    // Both sources start at local index=0 with timestamps within the 25ms merge window
+    // so cross-thread scheduling is deterministic while verifying merged timestamp order.
+    let src_wlan = Box::new(VecPacketSource {
+        link_type: LinkType::Ethernet,
+        packets: vec![
+            RawPacket {
+                index: 0,
+                timestamp_ns: 1_000_000_000,
+                link_type: LinkType::Ethernet,
+                orig_len: eth_frame.len() as u32,
+                data: eth_frame.clone(),
+                interface: Some("wlan0".to_string()),
+            },
+            RawPacket {
+                index: 1,
+                timestamp_ns: 1_010_000_000,
+                link_type: LinkType::Ethernet,
+                orig_len: eth_frame.len() as u32,
+                data: eth_frame.clone(),
+                interface: Some("wlan0".to_string()),
+            },
+        ]
+        .into(),
+    });
+    let src_vpn = Box::new(VecPacketSource {
+        link_type: LinkType::RawIp,
+        packets: vec![
+            RawPacket {
+                index: 0,
+                timestamp_ns: 1_005_000_000,
+                link_type: LinkType::RawIp,
+                orig_len: raw_ip_pkt.len() as u32,
+                data: raw_ip_pkt.clone(),
+                interface: Some("tailscale0".to_string()),
+            },
+            RawPacket {
+                index: 1,
+                timestamp_ns: 1_020_000_000,
+                link_type: LinkType::RawIp,
+                orig_len: raw_ip_pkt.len() as u32,
+                data: raw_ip_pkt.clone(),
+                interface: Some("tailscale0".to_string()),
+            },
+        ]
+        .into(),
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut merged =
+        MergedPacketSource::new(vec![src_wlan, src_vpn], stop, BackpressurePolicy::Block);
+
+    let mut collected = Vec::new();
+    while let Some(pkt) = merged.next_packet().expect("merged next") {
+        collected.push(pkt);
+    }
+    assert_eq!(collected.len(), 4);
+    for (expected_idx, pkt) in collected.iter().enumerate() {
+        assert_eq!(
+            pkt.index, expected_idx as u64,
+            "global index must be monotonic"
+        );
+    }
+    let ts_list: Vec<i64> = collected.iter().map(|p| p.timestamp_ns).collect();
+    assert_eq!(
+        ts_list,
+        vec![1_000_000_000, 1_005_000_000, 1_010_000_000, 1_020_000_000]
+    );
+
+    // Trigger EvidenceSlicer across mixed link types -> must automatically emit `.pcapng`
+    let dir = TempDir::new().expect("tempdir");
+    let mut ring = RingBuffer::default();
+    for pkt in &collected {
+        ring.push(pkt.clone());
+    }
+    let mut slicer = EvidenceSlicer::new(dir.path().to_path_buf(), &SlicerConfig::default());
+    let evicted = slicer.trigger(
+        7,
+        "MULTI_IFACE_TEST",
+        IpAddr::V4(client_ip),
+        IpAddr::V4(server_ip),
+        1_500_000_000,
+        &ring,
+    );
+    assert!(evicted.is_empty());
+    let done = slicer.flush_all();
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        done[0].path.extension().and_then(|e| e.to_str()),
+        Some("pcapng"),
+        "mixed link types must produce .pcapng"
+    );
+    assert_eq!(done[0].packet_count, 4);
+
+    // Verify PCAPNG IDB IfName & LinkType round-trip through OfflinePcapSource
+    let mut reader = OfflinePcapSource::from_path(&done[0].path).expect("open pcapng slice");
+    let mut roundtrip = Vec::new();
+    while let Some(pkt) = reader.next_packet().expect("read pcapng slice") {
+        roundtrip.push(pkt);
+    }
+    assert_eq!(roundtrip.len(), 4);
+    assert_eq!(roundtrip[0].link_type, LinkType::Ethernet);
+    assert_eq!(roundtrip[0].interface.as_deref(), Some("wlan0"));
+    assert_eq!(roundtrip[1].link_type, LinkType::RawIp);
+    assert_eq!(roundtrip[1].interface.as_deref(), Some("tailscale0"));
+
+    // Verify immediate export_packets_slice sorts out-of-order input and keeps single-link-type slices as `.pcap`
+    let uniform_slice = EvidenceSlicer::export_packets_slice(
+        dir.path(),
+        9,
+        "SINGLE_LT",
+        &[collected[2].clone(), collected[0].clone()],
+    )
+    .expect("single link type export");
+    assert_eq!(
+        uniform_slice.path.extension().and_then(|e| e.to_str()),
+        Some("pcap")
+    );
+    assert_eq!(uniform_slice.packet_count, 2);
+    let mut uniform_reader =
+        OfflinePcapSource::from_path(&uniform_slice.path).expect("open single link type pcap");
+    let u0 = uniform_reader.next_packet().expect("u0").expect("some");
+    let u1 = uniform_reader.next_packet().expect("u1").expect("some");
+    assert!(u0.timestamp_ns <= u1.timestamp_ns);
+
+    // Also verify IDB with explicit IfName in OfflinePcapSource
+    let mut idb_ng = Vec::new();
+    {
+        let mut w = PcapNgWriter::new(&mut idb_ng).expect("writer");
+        w.write_block(&Block::InterfaceDescription(InterfaceDescriptionBlock {
+            linktype: DataLink::ETHERNET,
+            snaplen: 65535,
+            options: vec![InterfaceDescriptionOption::IfName("en0".into())],
+        }))
+        .expect("idb");
+        w.write_block(&Block::EnhancedPacket(EnhancedPacketBlock {
+            interface_id: 0,
+            timestamp: Duration::from_secs(5),
+            original_len: eth_frame.len() as u32,
+            data: eth_frame.as_slice().into(),
+            options: vec![],
+        }))
+        .expect("epb");
+    }
+    let mut src_ng = OfflinePcapSource::from_seekable_reader(Cursor::new(idb_ng)).expect("src_ng");
+    let pkt_ng = src_ng.next_packet().expect("pkt").expect("some");
+    assert_eq!(pkt_ng.interface.as_deref(), Some("en0"));
+}
+
+#[test]
+fn phase1_cli_version_doctor_and_feature_gate() {
+    let bin = env!("CARGO_BIN_EXE_pktwatch");
+
+    // 1. `--version` prints 0.2.0
+    let ver_out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("version");
+    assert!(ver_out.status.success());
+    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
+    assert!(ver_stdout.contains("0.2.0"), "got version: {ver_stdout}");
+
+    // 2. `doctor` runs cleanly and checks dot + mmdb
+    let dir = TempDir::new().expect("tempdir");
+    let valid_mmdb = dir.path().join("test.mmdb");
+    std::fs::write(&valid_mmdb, b"mmdb-bytes").expect("write mmdb");
+    let doc_out = Command::new(bin)
+        .args(["doctor", "--mmdb", valid_mmdb.to_str().expect("utf8")])
+        .output()
+        .expect("doctor");
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_stdout.contains("pktwatch 0.2.0 doctor"));
+    assert!(doc_stdout.contains("graphviz-dot"));
+    assert!(doc_stdout.contains("test.mmdb"));
+
+    #[cfg(not(feature = "live-capture"))]
+    {
+        assert!(doc_stdout.contains("live-capture: compiled out (--no-default-features)"));
+
+        let auto_out = Command::new(bin).arg("--auto").output().expect("--auto");
+        assert!(
+            !auto_out.status.success(),
+            "--auto must error without live-capture"
+        );
+        let stderr = String::from_utf8_lossy(&auto_out.stderr);
+        assert!(stderr.contains("live-capture"));
+
+        let bare_out = Command::new(bin).output().expect("bare offline");
+        assert!(bare_out.status.success());
+        let bare_stdout = String::from_utf8_lossy(&bare_out.stdout);
+        assert!(bare_stdout.contains("--no-default-features"));
+    }
+}
+
+#[test]
+fn phase2_field_spans_single_vs_multisegment_reassembly() {
+    use pktwatch::decode::analyzer::ProtocolAnalyzer;
+    use pktwatch::ui::build_packet_row;
+
+    let client_ip = Ipv4Addr::new(10, 42, 0, 10);
+    let server_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301, 0x1302],
+        extensions: vec![
+            TlsExtSpec::Sni("pqc.example.com".to_string()),
+            TlsExtSpec::Alpn(vec![b"h2".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 64)]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403, 0x0804]),
+        ],
+    });
+
+    // 1. Single-packet TLS ClientHello: every L2/L3/L4/L7 field span aligns byte-for-byte in wire frame
+    let single_raw = RawPacket {
+        index: 1,
+        timestamp_ns: 1_000_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: 0,
+        data: make_tcp_eth_frame(
+            client_ip,
+            server_ip,
+            TcpOpts {
+                src_port: 51001,
+                dst_port: 443,
+                seq: 1001,
+                ack: 2001,
+                flags: 0x18,
+                window: 65535,
+            },
+            &ch,
+        ),
+        interface: Some("eth0".to_string()),
+    };
+
+    let mut analyzer = ProtocolAnalyzer::default();
+    let dec = dissect_packet(&single_raw).expect("dissect single");
+    let analysis = analyzer.process_packet(dec);
+    let row = build_packet_row(&single_raw, &analysis, 1_000_000_000);
+
+    let ip_layer = row
+        .layers
+        .iter()
+        .find(|l| l.title.starts_with("Internet Protocol v4"))
+        .expect("IPv4 layer");
+    let src_ip_span = ip_layer
+        .fields
+        .iter()
+        .find(|f| f.name == "Source IP")
+        .and_then(|f| f.span)
+        .expect("Source IP span");
+    assert_eq!(
+        &row.raw_bytes[src_ip_span.offset..src_ip_span.offset + src_ip_span.len],
+        &client_ip.octets()
+    );
+
+    let tcp_layer = row
+        .layers
+        .iter()
+        .find(|l| l.title.starts_with("TCP"))
+        .expect("TCP layer");
+    let dst_port_span = tcp_layer
+        .fields
+        .iter()
+        .find(|f| f.name == "Dst Port")
+        .and_then(|f| f.span)
+        .expect("Dst Port span");
+    assert_eq!(
+        &row.raw_bytes[dst_port_span.offset..dst_port_span.offset + dst_port_span.len],
+        &443u16.to_be_bytes()
+    );
+
+    let tls_layer = row
+        .layers
+        .iter()
+        .find(|l| l.title.starts_with("TLS Handshake"))
+        .expect("TLS layer");
+    let sni_field = tls_layer
+        .fields
+        .iter()
+        .find(|f| f.name == "SNI")
+        .expect("SNI field");
+    let sni_span = sni_field.span.expect("single-packet SNI span present");
+    let sni_bytes = &row.raw_bytes[sni_span.offset..sni_span.offset + sni_span.len];
+    assert!(
+        sni_bytes.ends_with(b"pqc.example.com"),
+        "expected SNI extension TLV ending in pqc.example.com, got {sni_bytes:?}"
+    );
+
+    // 2. Multi-segment split ClientHello: span on completing packet MUST be None with [reassembled stream]
+    let split = ch.len() / 2;
+    let seg1_raw = RawPacket {
+        index: 1,
+        timestamp_ns: 2_000_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: 0,
+        data: make_tcp_eth_frame(
+            client_ip,
+            server_ip,
+            TcpOpts {
+                src_port: 51002,
+                dst_port: 443,
+                seq: 1001,
+                ack: 2001,
+                flags: 0x10,
+                window: 65535,
+            },
+            &ch[..split],
+        ),
+        interface: None,
+    };
+    let seg2_raw = RawPacket {
+        index: 2,
+        timestamp_ns: 2_010_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: 0,
+        data: make_tcp_eth_frame(
+            client_ip,
+            server_ip,
+            TcpOpts {
+                src_port: 51002,
+                dst_port: 443,
+                seq: 1001 + split as u32,
+                ack: 2001,
+                flags: 0x18,
+                window: 65535,
+            },
+            &ch[split..],
+        ),
+        interface: None,
+    };
+
+    let mut analyzer2 = ProtocolAnalyzer::default();
+    let a1 = analyzer2.process_packet(dissect_packet(&seg1_raw).expect("d1"));
+    assert!(a1.app_events.is_empty());
+    let a2 = analyzer2.process_packet(dissect_packet(&seg2_raw).expect("d2"));
+    assert!(!a2.app_events.is_empty());
+    let multi_row = build_packet_row(&seg2_raw, &a2, 2_000_000_000);
+    let multi_tls = multi_row
+        .layers
+        .iter()
+        .find(|l| l.title.starts_with("TLS Handshake"))
+        .expect("multi TLS layer");
+    let multi_sni = multi_tls
+        .fields
+        .iter()
+        .find(|f| f.name == "SNI")
+        .expect("multi SNI field");
+    assert!(
+        multi_sni.span.is_none(),
+        "multi-segment TLS field must never mis-highlight a single segment offset"
+    );
+    assert!(
+        multi_sni.value.contains("[reassembled stream]"),
+        "expected [reassembled stream] tag, got {}",
+        multi_sni.value
+    );
+}
+
+#[test]
+fn phase2_follow_stream_ooo_consume_swimlane_zero_window_and_dot_svg() {
+    use pktwatch::incident::StreamDirection;
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = TempDir::new().expect("tempdir");
+    let client_ip = Ipv4Addr::new(10, 77, 0, 5);
+    let server_ip = Ipv4Addr::new(198, 51, 100, 77);
+    let c_port = 52123;
+    let s_port = 443;
+
+    // Craft SNI containing DOT metacharacters to verify strict DOT escaping through full pipeline
+    let ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0301,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("api\"<inj>{a|b}.example.com".to_string()),
+            TlsExtSpec::Alpn(vec![b"h2".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 64)]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403]),
+        ],
+    });
+    let sh = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x77; 32],
+        0x1301,
+        Some(0x0304),
+        Some((0x001D, Some(32))), // classical downgrade -> triggers PQC_DOWNGRADE alert storyboard!
+    );
+
+    let split = ch.len() / 2;
+    let frames: Vec<(i64, Vec<u8>)> = vec![
+        (
+            1_000_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1000,
+                    ack: 0,
+                    flags: 0x02, // SYN
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        (
+            1_004_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2000,
+                    ack: 1001,
+                    flags: 0x12, // SYN-ACK
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        (
+            1_008_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1001,
+                    ack: 2001,
+                    flags: 0x10, // ACK
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        // Deliver ClientHello seg2 BEFORE seg1 (out-of-order!) AND note TLS consume() runs!
+        (
+            1_012_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1001 + split as u32,
+                    ack: 2001,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                &ch[split..],
+            ),
+        ),
+        (
+            1_016_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1001,
+                    ack: 2001,
+                    flags: 0x10,
+                    window: 65535,
+                },
+                &ch[..split],
+            ),
+        ),
+        // Zero-window stall from server before ServerHello
+        (
+            1_020_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2001,
+                    ack: 1001 + ch.len() as u32,
+                    flags: 0x10,
+                    window: 0, // ZeroWindow!
+                },
+                &[],
+            ),
+        ),
+        (
+            1_025_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2001,
+                    ack: 1001 + ch.len() as u32,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                &sh,
+            ),
+        ),
+    ];
+
+    let pcap_path = dir.path().join("ooo_tls_trace.pcap");
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+    let source = OfflinePcapSource::from_path(&pcap_path).expect("open");
+
+    let (ui_tx, ui_rx) = bounded(32);
+    let stop = Arc::new(AtomicBool::new(false));
+    let report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: true,
+            ..FullAnalysisOptions::default()
+        },
+        stop,
+        Some(ui_tx),
+    )
+    .expect("pipeline");
+
+    let mut last_snap: Option<UiSnapshot> = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        last_snap = Some(s);
+    }
+    let snap = last_snap.expect("snapshot");
+
+    let flow = snap
+        .flows
+        .iter()
+        .find(|f| f.server_port == s_port && f.client_port == c_port)
+        .expect("tracked TLS flow");
+    assert!(
+        flow.zero_window_stalls >= 1,
+        "expected zero-window stall counter >= 1, got {}",
+        flow.zero_window_stalls
+    );
+    assert!(
+        flow.out_of_order >= 1,
+        "expected out_of_order counter >= 1, got {}",
+        flow.out_of_order
+    );
+
+    let trace = snap
+        .flow_traces
+        .iter()
+        .find(|t| t.key.client_port == c_port && t.key.server_port == s_port)
+        .expect("flow trace present in snapshot");
+
+    // In-order reassembled bidirectional bytes MUST survive TcpReassembler::consume()!
+    let mut c2s_bytes = Vec::new();
+    let mut s2c_bytes = Vec::new();
+    for chunk in &trace.transcript.chunks {
+        match chunk.direction {
+            StreamDirection::ClientToServer => c2s_bytes.extend_from_slice(&chunk.data),
+            StreamDirection::ServerToClient => s2c_bytes.extend_from_slice(&chunk.data),
+        }
+    }
+    assert_eq!(
+        c2s_bytes, ch,
+        "C2S transcript must be in exact seq order despite OOO delivery and TLS consume()"
+    );
+    assert_eq!(
+        s2c_bytes, sh,
+        "S2C transcript must match ServerHello record despite TLS consume()"
+    );
+
+    // Swimlane events ordered by timestamp with handshake + TLS + ZeroWindow milestones
+    assert!(!trace.swimlane.is_empty());
+    for win in trace.swimlane.windows(2) {
+        assert!(win[0].timestamp_ns <= win[1].timestamp_ns);
+    }
+    let swim_labels: Vec<&str> = trace.swimlane.iter().map(|e| e.label.as_str()).collect();
+    assert!(
+        swim_labels.iter().any(|l| l.contains("SYN|ACK")),
+        "expected SYN|ACK swimlane label, got {swim_labels:?}"
+    );
+    assert!(
+        swim_labels.iter().any(|l| l.contains("ZERO-WIN")),
+        "expected ZERO-WIN swimlane label, got {swim_labels:?}"
+    );
+
+    // Validate both Flow DOT and Storyboard DOT (and compile with /usr/bin/dot if installed)
+    let flow_dot = flow.to_dot();
+    assert!(flow_dot.starts_with("digraph pktwatch_flow {"));
+    assert!(flow_dot.contains("zwin=1"));
+    assert!(flow_dot.contains("\\\"\\<inj\\>\\{a\\|b\\}"));
+
+    let alert_sb = report
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "PQC_DOWNGRADE")
+        .expect("PQC_DOWNGRADE alert storyboard");
+    let alert_dot = alert_sb.to_dot();
+    assert!(alert_dot.starts_with("digraph pktwatch_incident {"));
+
+    if Path::new("/usr/bin/dot").exists() {
+        for dot_src in [&flow_dot, &alert_dot] {
+            let mut child = Command::new("/usr/bin/dot")
+                .arg("-Tsvg")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn dot");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(dot_src.as_bytes())
+                .expect("write dot");
+            let out = child.wait_with_output().expect("wait dot");
+            assert!(
+                out.status.success(),
+                "dot -Tsvg failed on generated DOT: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("<svg"));
+        }
+    }
+}
+
+#[test]
+fn phase2_ui_inspector_quick_filter_export_and_localhost_web_sse() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use pcap_file::pcap::PcapReader;
+    use pktwatch::ui::web::{WebServerHandle, MAX_WEB_CLIENTS};
+    use pktwatch::ui::{InspectorTab, UiMode};
+    use std::io::{BufRead, BufReader, Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+
+    let dir = TempDir::new().expect("tempdir");
+    let client_ip = Ipv4Addr::new(10, 88, 0, 12);
+    let server_ip = Ipv4Addr::new(93, 184, 216, 44);
+
+    let frame_bytes = make_tcp_eth_frame(
+        client_ip,
+        server_ip,
+        TcpOpts {
+            src_port: 54000,
+            dst_port: 80,
+            seq: 1,
+            ack: 1,
+            flags: 0x18,
+            window: 65535,
+        },
+        b"GET /hello HTTP/1.1\r\nHost: example.org\r\n\r\n",
+    );
+    let raw_pkt = RawPacket {
+        index: 1,
+        timestamp_ns: 5_000_000_000,
+        link_type: LinkType::Ethernet,
+        orig_len: frame_bytes.len() as u32,
+        data: frame_bytes,
+        interface: Some("eth0".to_string()),
+    };
+
+    // Gate packet source so we can also test headless `--web` live endpoint mid-pipeline!
+    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<()>(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+    struct GatedSource {
+        pkts: std::collections::VecDeque<RawPacket>,
+        ready_tx: Option<crossbeam_channel::Sender<()>>,
+        release_rx: crossbeam_channel::Receiver<()>,
+    }
+    impl PacketSource for GatedSource {
+        fn link_type(&self) -> LinkType {
+            LinkType::Ethernet
+        }
+        fn next_packet(&mut self) -> Result<Option<RawPacket>, pktwatch::capture::CaptureError> {
+            if let Some(p) = self.pkts.pop_front() {
+                return Ok(Some(p));
+            }
+            if let Some(tx) = self.ready_tx.take() {
+                let _ = tx.send(());
+                let _ = self.release_rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(None)
+        }
+    }
+
+    // Reserve ephemeral port cleanly
+    let web_port = {
+        let sock = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        sock.local_addr().expect("local_addr").port()
+    };
+
+    let ev_dir = dir.path().join("ev");
+    let pkt_clone = raw_pkt.clone();
+    let stop_headless = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_headless);
+    let pipe_thread = std::thread::spawn(move || {
+        let mut pkts = std::collections::VecDeque::new();
+        pkts.push_back(pkt_clone);
+        let src = GatedSource {
+            pkts,
+            ready_tx: Some(ready_tx),
+            release_rx,
+        };
+        run_full_source_pipeline_with_ui(
+            Box::new(src),
+            FullAnalysisOptions {
+                evidence_dir: ev_dir,
+                sqlite_path: None,
+                is_live: true,
+                enable_evidence_slicer: false,
+                web_enabled: true,
+                web_port,
+                ..FullAnalysisOptions::default()
+            },
+            stop_bg,
+            None, // Headless: ui_tx MUST NOT be required for --web snapshots!
+        )
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("headless source drained initial packet");
+
+    // Poll localhost /api/snapshot.json briefly until initial packet snapshot is published
+    let mut headless_json = String::new();
+    for _ in 0..30 {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", web_port)) {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let _ = stream.write_all(
+                b"GET /api/snapshot.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            );
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            if resp.contains("\"captured_packets\":1") {
+                headless_json = resp;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = release_tx.send(());
+    pipe_thread
+        .join()
+        .expect("join pipeline")
+        .expect("headless pipeline ok");
+    assert!(
+        headless_json.contains("\"captured_packets\":1"),
+        "headless --web must publish live snapshot JSON even with ui_tx = None, got: {headless_json}"
+    );
+
+    // Test WebServerHandle HTML, SSE streaming, live update, and MAX_WEB_CLIENTS=16 cap
+    let web_stop = Arc::new(AtomicBool::new(false));
+    let mut ring = RingBuffer::new(64, 1024 * 1024);
+    ring.push(raw_pkt.clone());
+    let shared_ring = Arc::new(Mutex::new(ring));
+
+    // Build UiSnapshot for AppState & WebServerHandle tests
+    let (ui_tx, ui_rx) = bounded(8);
+    let _ = run_full_source_pipeline_with_ui(
+        Box::new(VecPacketSource {
+            link_type: LinkType::Ethernet,
+            packets: vec![raw_pkt.clone()].into(),
+        }),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev2"),
+            sqlite_path: None,
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("snapshot run");
+    let mut final_snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        final_snap = Some(s);
+    }
+    let snap = final_snap.expect("snap");
+    let initial_json = serde_json::to_string(&snap).expect("json");
+    let mut web = WebServerHandle::start(0, initial_json, Arc::clone(&web_stop)).expect("web");
+
+    // GET /
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect /");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut html = String::new();
+        s.read_to_string(&mut html).unwrap();
+        assert!(html.starts_with("HTTP/1.1 200 OK"));
+        assert!(html.contains("PKTWATCH"));
+        assert!(html.contains("textContent"));
+    }
+
+    // GET /events SSE stream + live publish_json
+    {
+        let sse = TcpStream::connect(web.addr).expect("connect /events");
+        sse.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let mut sse_w = sse.try_clone().unwrap();
+        sse_w
+            .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(sse);
+        let mut header = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            header.push_str(&line);
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        assert!(header.contains("text/event-stream"));
+        let mut first_event = String::new();
+        reader.read_line(&mut first_event).unwrap();
+        assert!(first_event.starts_with("data: "));
+
+        // Skip empty SSE separator line and publish updated JSON
+        let mut blank = String::new();
+        reader.read_line(&mut blank).unwrap();
+        web.publish_json("{\"captured_packets\":999}".to_string());
+        let mut second_event = String::new();
+        reader.read_line(&mut second_event).unwrap();
+        assert!(second_event.contains("\"captured_packets\":999"));
+    }
+
+    // Open MAX_WEB_CLIENTS=16 SSE connections and verify 17th gets 503
+    {
+        let mut held = Vec::with_capacity(MAX_WEB_CLIENTS);
+        for _ in 0..MAX_WEB_CLIENTS {
+            let mut s = TcpStream::connect(web.addr).expect("connect sse holder");
+            s.set_read_timeout(Some(Duration::from_millis(500))).ok();
+            s.write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+            held.push(s);
+        }
+        let mut s17 = TcpStream::connect(web.addr).expect("connect 17th");
+        s17.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s17.write_all(
+            b"GET /api/snapshot.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp17 = String::new();
+        s17.read_to_string(&mut resp17).unwrap();
+        assert!(
+            resp17.starts_with("HTTP/1.1 503"),
+            "17th concurrent client must be rejected with 503, got: {resp17}"
+        );
+    }
+    web.stop();
+
+    // Test AppState: F quick filter, invalid filter preservation, Inspector 1..5, DOT save, X export
+    let export_dir = dir.path().join("ui_exports");
+    let mut app = AppState::new(snap, None).with_runtime_context(
+        export_dir.clone(),
+        false,
+        Some(shared_ring),
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE));
+    assert!(app.active_filter.is_some());
+    let prev_expr = app.active_filter_expr.clone().expect("quick filter expr");
+
+    // Enter invalid filter -> error shown, previous valid filter preserved!
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for ch in "broken===".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.filter_error.is_some());
+    assert_eq!(app.active_filter_expr.as_deref(), Some(prev_expr.as_str()));
+    // Cancel edit
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.filter_editing);
+
+    // Open Inspector and render all 4 consolidated tabs
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Tree));
+    for sub_key in ['1', '2', '3', '4'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(sub_key), KeyModifiers::NONE));
+        let mut term = Terminal::new(TestBackend::new(120, 35)).expect("term");
+        term.draw(|f| render(f, &mut app)).expect("render subtab");
+    }
+
+    // Export flow slice via 'x' and confirm valid .pcap file lands inside export_dir
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    let mut exported_msg = None;
+    for _ in 0..40 {
+        app.poll_async_status();
+        if let Some(msg) = &app.status_message {
+            if msg.starts_with("Exported ") {
+                exported_msg = Some(msg.clone());
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        exported_msg.is_some(),
+        "expected async export completion status, got {:?}",
+        app.status_message
+    );
+    let pcap_files: Vec<_> = std::fs::read_dir(&export_dir)
+        .expect("export_dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pcap"))
+        .collect();
+    assert_eq!(pcap_files.len(), 1);
+    let mut reader =
+        PcapReader::new(std::fs::File::open(pcap_files[0].path()).unwrap()).expect("pcap reader");
+    assert!(reader.next_packet().transpose().unwrap().is_some());
+}
+
+fn make_udp_eth_frame(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp = build_udp_datagram(src_port, dst_port, payload);
+    let ip = build_ipv4_packet(src_ip, dst_ip, 17, &udp);
+    build_ethernet_frame([0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11], 0x0800, &ip)
+}
+
+fn encrypt_quic_initial(
+    version: u32,
+    dcid: &[u8],
+    scid: &[u8],
+    pn: u32,
+    pn_len: usize,
+    frames: &[u8],
+    pad_to: usize,
+) -> Vec<u8> {
+    use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+    use aes::Aes128;
+    use aes_gcm::{aead::Aead, aead::Payload, Aes128Gcm};
+    use pktwatch::decode::quic::{derive_client_initial_keys, encode_varint, QUIC_VERSION_2};
+
+    let keys = derive_client_initial_keys(version, dcid).expect("quic keys");
+    let initial_bits = if version == QUIC_VERSION_2 {
+        0b01
+    } else {
+        0b00
+    };
+    let pn_len = pn_len.clamp(1, 4);
+    let mut out = vec![0xc0 | (initial_bits << 4) | ((pn_len as u8) - 1)];
+    out.extend_from_slice(&version.to_be_bytes());
+    out.push(dcid.len() as u8);
+    out.extend_from_slice(dcid);
+    out.push(scid.len() as u8);
+    out.extend_from_slice(scid);
+    encode_varint(0, &mut out).expect("token len");
+
+    let mut plaintext = frames.to_vec();
+    let min_pt = 4usize.saturating_sub(pn_len);
+    if plaintext.len() < min_pt {
+        plaintext.resize(min_pt, 0x00);
+    }
+    let mut tmp_len = Vec::new();
+    let est_len = pn_len + plaintext.len() + 16;
+    encode_varint(est_len as u64, &mut tmp_len).expect("len varint");
+    let cur_total = out.len() + tmp_len.len() + est_len;
+    if pad_to > cur_total {
+        plaintext.resize(plaintext.len() + (pad_to - cur_total), 0x00);
+    }
+    let payload_len = pn_len + plaintext.len() + 16;
+    encode_varint(payload_len as u64, &mut out).expect("payload len");
+    let pn_offset = out.len();
+
+    let pn_be = pn.to_be_bytes();
+    out.extend_from_slice(&pn_be[4 - pn_len..4]);
+    let payload_start = out.len();
+    let aad = out[..payload_start].to_vec();
+
+    let mut nonce = keys.iv;
+    let pn_u64 = u64::from(pn).to_be_bytes();
+    for i in 0..8 {
+        nonce[4 + i] ^= pn_u64[i];
+    }
+
+    let ct = Aes128Gcm::new_from_slice(&keys.key)
+        .expect("gcm")
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .expect("encrypt");
+    out.extend_from_slice(&ct);
+
+    let mut sample_block = GenericArray::clone_from_slice(&out[pn_offset + 4..pn_offset + 20]);
+    Aes128::new_from_slice(&keys.hp)
+        .expect("hp")
+        .encrypt_block(&mut sample_block);
+    let mask = sample_block.as_slice();
+    out[0] ^= mask[0] & 0x0f;
+    for i in 0..pn_len {
+        out[pn_offset + i] ^= mask[1 + i];
+    }
+    out
+}
+
+fn build_crypto_frame(offset: u64, data: &[u8]) -> Vec<u8> {
+    use pktwatch::decode::quic::encode_varint;
+    let mut f = vec![0x06];
+    encode_varint(offset, &mut f).expect("off");
+    encode_varint(data.len() as u64, &mut f).expect("len");
+    f.extend_from_slice(data);
+    f
+}
+
+fn build_synthetic_asn_mmdb_bytes(asn: u32, org: &str) -> Vec<u8> {
+    fn ctrl(t: u8, sz: usize) -> Vec<u8> {
+        if sz < 29 {
+            vec![(t << 5) | (sz as u8)]
+        } else {
+            vec![(t << 5) | 29, (sz - 29) as u8]
+        }
+    }
+    fn m_str(s: &str) -> Vec<u8> {
+        let mut o = ctrl(2, s.len());
+        o.extend_from_slice(s.as_bytes());
+        o
+    }
+    fn m_u32(v: u32) -> Vec<u8> {
+        let b = v.to_be_bytes();
+        let tr: Vec<u8> = b.iter().copied().skip_while(|&x| x == 0).collect();
+        let mut o = ctrl(6, tr.len());
+        o.extend_from_slice(&tr);
+        o
+    }
+    fn m_u16(v: u16) -> Vec<u8> {
+        let b = v.to_be_bytes();
+        let tr: Vec<u8> = b.iter().copied().skip_while(|&x| x == 0).collect();
+        let mut o = ctrl(5, tr.len());
+        o.extend_from_slice(&tr);
+        o
+    }
+
+    let mut out = Vec::new();
+    let rec = 17u32.to_be_bytes();
+    out.extend_from_slice(&rec[1..4]);
+    out.extend_from_slice(&rec[1..4]);
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&ctrl(7, 2));
+    out.extend_from_slice(&m_str("autonomous_system_number"));
+    out.extend_from_slice(&m_u32(asn));
+    out.extend_from_slice(&m_str("autonomous_system_organization"));
+    out.extend_from_slice(&m_str(org));
+    out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    out.extend_from_slice(&ctrl(7, 9));
+    out.extend_from_slice(&m_str("binary_format_major_version"));
+    out.extend_from_slice(&m_u16(2));
+    out.extend_from_slice(&m_str("binary_format_minor_version"));
+    out.extend_from_slice(&m_u16(0));
+    out.extend_from_slice(&m_str("build_epoch"));
+    out.extend_from_slice(&[0x01, 1, 1]);
+    out.extend_from_slice(&m_str("database_type"));
+    out.extend_from_slice(&m_str("GeoLite2-ASN"));
+    out.extend_from_slice(&m_str("description"));
+    out.extend_from_slice(&ctrl(7, 0));
+    out.extend_from_slice(&m_str("ip_version"));
+    out.extend_from_slice(&m_u16(4));
+    out.extend_from_slice(&m_str("languages"));
+    out.extend_from_slice(&[0x00, 4]); // array(0)
+    out.extend_from_slice(&m_str("node_count"));
+    out.extend_from_slice(&m_u32(1));
+    out.extend_from_slice(&m_str("record_size"));
+    out.extend_from_slice(&m_u16(24));
+    out
+}
+
+#[test]
+fn phase3_quic_v1_v2_initial_fragmented_crypto_sni_h3_ja4_pqc_pending_and_mmdb() {
+    use pktwatch::decode::quic::{QUIC_VERSION_1, QUIC_VERSION_2};
+
+    let dir = TempDir::new().expect("tempdir");
+    let mmdb_path = dir.path().join("test-asn.mmdb");
+    std::fs::write(&mmdb_path, build_synthetic_asn_mmdb_bytes(13335, "TestNet"))
+        .expect("write mmdb");
+
+    let client_ip = Ipv4Addr::new(10, 66, 0, 15);
+    let cf_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let gg_ip = Ipv4Addr::new(8, 8, 8, 8);
+
+    // Strip 5-byte TLS record header `[..5]` because QUIC CRYPTO frames carry bare TLS handshake bytes!
+    let ch_v2_rec = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301, 0x1302],
+        extensions: vec![
+            TlsExtSpec::Sni("quic-v2.example.org".to_string()),
+            TlsExtSpec::Alpn(vec![b"h3".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768, 0x001D]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403, 0x0804]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 64)]),
+        ],
+    });
+    let bare_ch_v2 = &ch_v2_rec[5..];
+    let split = bare_ch_v2.len() / 2;
+
+    let ch_v1_rec = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("quic-v1.example.org".to_string()),
+            TlsExtSpec::Alpn(vec![b"h3".to_vec()]),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![0x001D]),
+            TlsExtSpec::SignatureAlgorithms(vec![0x0403]),
+            TlsExtSpec::KeyShare(vec![(0x001D, 32)]),
+        ],
+    });
+    let bare_ch_v1 = &ch_v1_rec[5..];
+
+    let dcid_v2 = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let dcid_v1 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+    // Deliver QUIC v2 CRYPTO chunks out of order (chunk2 first, then chunk1), plus Retry (0b00) and VersionNeg!
+    let v2_chunk2 = build_crypto_frame(split as u64, &bare_ch_v2[split..]);
+    let v2_chunk1 = build_crypto_frame(0, &bare_ch_v2[..split]);
+    let q_v2_pkt1 = encrypt_quic_initial(QUIC_VERSION_2, &dcid_v2, b"", 0, 2, &v2_chunk2, 1200);
+    let q_v2_pkt2 = encrypt_quic_initial(QUIC_VERSION_2, &dcid_v2, b"", 1, 2, &v2_chunk1, 1200);
+    let q_v1_pkt = encrypt_quic_initial(
+        QUIC_VERSION_1,
+        &dcid_v1,
+        b"",
+        0,
+        1,
+        &build_crypto_frame(0, bare_ch_v1),
+        1200,
+    );
+
+    // QUIC v2 Retry has type bits 0b00 (`0xc0`) and MUST NOT be parsed as Initial!
+    let mut v2_retry = vec![0xc0, 0x6b, 0x33, 0x43, 0xcf, 8];
+    v2_retry.extend_from_slice(&dcid_v2);
+    v2_retry.push(0);
+    v2_retry.extend_from_slice(&[0x5a; 24]);
+
+    let vn_pkt = vec![
+        0x80, 0, 0, 0, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf,
+    ];
+
+    let frames = vec![
+        (
+            1_000_000_000,
+            make_udp_eth_frame(client_ip, cf_ip, 44100, 443, &q_v2_pkt1),
+        ),
+        (
+            1_005_000_000,
+            make_udp_eth_frame(cf_ip, client_ip, 443, 44100, &v2_retry),
+        ),
+        (
+            1_010_000_000,
+            make_udp_eth_frame(client_ip, cf_ip, 44100, 443, &q_v2_pkt2),
+        ),
+        (
+            1_020_000_000,
+            make_udp_eth_frame(cf_ip, client_ip, 443, 44100, &vn_pkt),
+        ),
+        (
+            1_030_000_000,
+            make_udp_eth_frame(client_ip, gg_ip, 44101, 443, &q_v1_pkt),
+        ),
+    ];
+
+    let pcap_path = dir.path().join("quic_v1_v2.pcap");
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+    let source = OfflinePcapSource::from_path(&pcap_path).expect("open");
+
+    let (ui_tx, ui_rx) = bounded(16);
+    let report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: false,
+            mmdb_paths: vec![mmdb_path],
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("quic pipeline");
+
+    assert_eq!(report.pqc_summary.total_sessions, 2);
+    assert_eq!(
+        report.pqc_summary.pending, 2,
+        "passive QUIC ClientHello sessions must record PQC status as Pending"
+    );
+
+    let v2_tls = report
+        .tls_sessions
+        .iter()
+        .find(|s| s.sni.as_deref() == Some("quic-v2.example.org"))
+        .expect("QUIC v2 session");
+    assert_eq!(v2_tls.status, PqcAuditStatus::Pending);
+    let ja4_v2 = v2_tls.ja4.as_deref().expect("JA4 v2");
+    assert!(
+        ja4_v2.starts_with("q13d") && ja4_v2.contains("h3_"),
+        "expected QUIC TLS 1.3 h3 JA4 starting with q13d, got {ja4_v2}"
+    );
+
+    let v1_tls = report
+        .tls_sessions
+        .iter()
+        .find(|s| s.sni.as_deref() == Some("quic-v1.example.org"))
+        .expect("QUIC v1 session");
+    assert_eq!(v1_tls.status, PqcAuditStatus::Pending);
+    assert!(v1_tls.ja4.as_deref().unwrap_or("").starts_with("q13d"));
+
+    let mut snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        snap = Some(s);
+    }
+    let snap = snap.expect("ui snapshot");
+
+    let flow_v2 = snap
+        .flows
+        .iter()
+        .find(|f| f.server_ip == IpAddr::V4(cf_ip) && f.client_port == 44100)
+        .expect("QUIC v2 flow");
+    assert_eq!(flow_v2.proto, "QUIC");
+    assert_eq!(flow_v2.service_name.as_deref(), Some("https/quic"));
+    assert_eq!(flow_v2.asn_info.as_deref(), Some("AS13335 TestNet"));
+    assert_eq!(flow_v2.sni.as_deref(), Some("quic-v2.example.org"));
+
+    let pkt_v2_row = snap
+        .packets
+        .iter()
+        .find(|p| p.proto == "QUIC" && p.info.contains("quic-v2.example.org"))
+        .expect("QUIC v2 completing ClientHello packet row");
+    assert!(pkt_v2_row
+        .layers
+        .iter()
+        .any(|l| l.title.contains("QUIC v2")));
+    assert!(pkt_v2_row
+        .layers
+        .iter()
+        .flat_map(|l| l.fields.iter())
+        .any(|f| f.name == "IANA Service" && f.value == "https/quic"));
+}
+
+#[test]
+fn phase3_tcp_ewma_rtt_jitter_zero_window_and_corrupt_mmdb_resilience() {
+    let dir = TempDir::new().expect("tempdir");
+    let bad_mmdb = dir.path().join("bad.mmdb");
+    std::fs::write(&bad_mmdb, b"corrupted").expect("write bad mmdb");
+    let missing_mmdb = dir.path().join("missing.mmdb");
+
+    let client_ip = Ipv4Addr::new(10, 99, 0, 5);
+    let server_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let c_port = 55001;
+    let s_port = 443;
+
+    // Sample 1: SYN (t=1.000s) -> SYN-ACK (t=1.010s) => RTT sample = 10ms
+    // Sample 2: C2S HTTP/data (t=1.020s) -> S2C ACK (t=1.050s) => RTT sample = 30ms -> positive jitter!
+    // Also include a ZeroWindow frame cleanly.
+    let frames = vec![
+        (
+            1_000_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1000,
+                    ack: 0,
+                    flags: 0x02, // SYN
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        (
+            1_010_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2000,
+                    ack: 1001,
+                    flags: 0x12, // SYN-ACK (sample1 = 10ms)
+                    window: 65535,
+                },
+                &[],
+            ),
+        ),
+        (
+            1_020_000_000,
+            make_tcp_eth_frame(
+                client_ip,
+                server_ip,
+                TcpOpts {
+                    src_port: c_port,
+                    dst_port: s_port,
+                    seq: 1001,
+                    ack: 2001,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            ),
+        ),
+        (
+            1_050_000_000,
+            make_tcp_eth_frame(
+                server_ip,
+                client_ip,
+                TcpOpts {
+                    src_port: s_port,
+                    dst_port: c_port,
+                    seq: 2001,
+                    ack: 1028, // acknowledges all 27 data bytes (sample2 = 30ms!)
+                    flags: 0x10,
+                    window: 0, // ZeroWindow too!
+                },
+                &[],
+            ),
+        ),
+    ];
+
+    let pcap_path = dir.path().join("ewma_jitter.pcap");
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+    let source = OfflinePcapSource::from_path(&pcap_path).expect("open");
+
+    let (ui_tx, ui_rx) = bounded(16);
+    let _report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: false,
+            mmdb_paths: vec![missing_mmdb, bad_mmdb],
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("resilient pipeline despite missing/corrupt MMDB");
+
+    let mut snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        snap = Some(s);
+    }
+    let snap = snap.expect("snapshot");
+    let flow = snap
+        .flows
+        .iter()
+        .find(|f| f.client_port == c_port && f.server_port == s_port)
+        .expect("flow");
+    assert_eq!(flow.service_name.as_deref(), Some("https"));
+    assert_eq!(flow.zero_window_stalls, 1);
+    // Initial handshake RTT = 10ms = 10_000_000ns
+    assert_eq!(flow.rtt_ns, Some(10_000_000));
+    // EWMA: srtt = (7*10ms + 30ms)/8 = 12.5ms = 12_500_000ns
+    assert_eq!(flow.srtt_ns, Some(12_500_000));
+    // Jitter: rttvar = (3*0 + |30ms - 10ms|)/4 = 5ms = 5_000_000ns
+    assert_eq!(flow.rtt_jitter_ns, Some(5_000_000));
+
+    let mut app = AppState::new(snap, None);
+    app.active_tab = Tab::Flows;
+    let mut term = Terminal::new(TestBackend::new(140, 35)).expect("tb");
+    term.draw(|f| render(f, &mut app))
+        .expect("render flows with jitter");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_eth_mac_tcp(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    opts: TcpOpts,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp = build_tcp_segment(opts, payload);
+    let ip = build_ipv4_packet(src_ip, dst_ip, 6, &tcp);
+    build_ethernet_frame(src_mac, dst_mac, 0x0800, &ip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_eth_mac_udp(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp = build_udp_datagram(src_port, dst_port, payload);
+    let ip = build_ipv4_packet(src_ip, dst_ip, 17, &udp);
+    build_ethernet_frame(src_mac, dst_mac, 0x0800, &ip)
+}
+
+#[test]
+fn phase4_full_scope_network_topology_tui_tab6_inspector_and_web_dot() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use pktwatch::incident::topology::{
+        DeviceCategory, NetworkTopology, TrafficRole, MAX_TOPOLOGY_EDGES, MAX_TOPOLOGY_NODES,
+    };
+    use pktwatch::ui::web::WebServerHandle;
+    use pktwatch::ui::{
+        InspectorScope, InspectorTab, NetworkLayoutMode, NetworkPaneFocus, NetworkRoleFilter,
+        UiMode,
+    };
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    let dir = TempDir::new().expect("tempdir");
+
+    let gw_mac = [0x00, 0x00, 0x0c, 0xaa, 0xbb, 0x01]; // Cisco gateway
+    let src1_mac = [0xa4, 0x83, 0xe7, 0x00, 0x00, 0x11]; // Apple
+    let src2_mac = [0x54, 0x60, 0x09, 0x00, 0x00, 0x12]; // Google
+    let src3_mac = [0x00, 0x02, 0xb3, 0x00, 0x00, 0x13]; // Intel
+    let src4_mac = [0x24, 0x0a, 0xc4, 0x00, 0x00, 0x14]; // Espressif
+    let src5_mac = [0xb8, 0x27, 0xeb, 0x00, 0x00, 0x15]; // Raspberry Pi
+    let cast_mac = [0x3c, 0x5a, 0xb4, 0x00, 0x00, 0x50]; // LAN media receiver
+
+    let gw_ip = Ipv4Addr::new(192, 168, 29, 1);
+    let src1 = Ipv4Addr::new(192, 168, 29, 11);
+    let src2 = Ipv4Addr::new(192, 168, 29, 12);
+    let src3 = Ipv4Addr::new(192, 168, 29, 13);
+    let src4 = Ipv4Addr::new(192, 168, 29, 14);
+    let src5 = Ipv4Addr::new(192, 168, 29, 15);
+
+    let yt_ip = Ipv4Addr::new(142, 250, 190, 46);
+    let cast_ip = Ipv4Addr::new(192, 168, 29, 50);
+    let gh_ip = Ipv4Addr::new(140, 82, 114, 25);
+    let iot_ip = Ipv4Addr::new(54, 239, 28, 85);
+    let nf_ip = Ipv4Addr::new(151, 101, 1, 69);
+    let shared_dns = Ipv4Addr::new(1, 1, 1, 1);
+
+    let yt_ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("www.youtube.com".to_string()),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 32)]),
+        ],
+    });
+    let yt_sh = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x44; 32],
+        0x1301,
+        Some(0x0304),
+        Some((GROUP_X25519_MLKEM768, Some(32))),
+    );
+    let nf_ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("api.netflix.com".to_string()),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![0x001D]),
+            TlsExtSpec::KeyShare(vec![(0x001D, 32)]),
+        ],
+    });
+
+    let mut frames: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut ts = 1_000_000_000i64;
+    let mut push_frame = |f: Vec<u8>| {
+        frames.push((ts, f));
+        ts += 50_000_000;
+    };
+
+    // Source 1 -> YouTube TLS + server reply + shared DNS
+    push_frame(make_eth_mac_tcp(
+        src1_mac,
+        gw_mac,
+        src1,
+        yt_ip,
+        TcpOpts {
+            src_port: 51011,
+            dst_port: 443,
+            seq: 1,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+        },
+        &[],
+    ));
+    push_frame(make_eth_mac_tcp(
+        gw_mac,
+        src1_mac,
+        yt_ip,
+        src1,
+        TcpOpts {
+            src_port: 443,
+            dst_port: 51011,
+            seq: 100,
+            ack: 2,
+            flags: 0x12,
+            window: 65535,
+        },
+        &[],
+    ));
+    push_frame(make_eth_mac_tcp(
+        src1_mac,
+        gw_mac,
+        src1,
+        yt_ip,
+        TcpOpts {
+            src_port: 51011,
+            dst_port: 443,
+            seq: 2,
+            ack: 101,
+            flags: 0x18,
+            window: 65535,
+        },
+        &yt_ch,
+    ));
+    push_frame(make_eth_mac_tcp(
+        gw_mac,
+        src1_mac,
+        yt_ip,
+        src1,
+        TcpOpts {
+            src_port: 443,
+            dst_port: 51011,
+            seq: 101,
+            ack: 2 + yt_ch.len() as u32,
+            flags: 0x18,
+            window: 65535,
+        },
+        &yt_sh,
+    ));
+
+    // Source 2 -> Cast LAN media port 8009 + reply
+    push_frame(make_eth_mac_tcp(
+        src2_mac,
+        cast_mac,
+        src2,
+        cast_ip,
+        TcpOpts {
+            src_port: 51012,
+            dst_port: 8009,
+            seq: 1,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+        },
+        &[],
+    ));
+    push_frame(make_eth_mac_tcp(
+        cast_mac,
+        src2_mac,
+        cast_ip,
+        src2,
+        TcpOpts {
+            src_port: 8009,
+            dst_port: 51012,
+            seq: 50,
+            ack: 2,
+            flags: 0x12,
+            window: 65535,
+        },
+        &[],
+    ));
+
+    // Source 3: mid-stream inbound 443 -> ephemeral 37400 packet WITH NO SYN!
+    push_frame(make_eth_mac_tcp(
+        gw_mac,
+        src3_mac,
+        gh_ip,
+        src3,
+        TcpOpts {
+            src_port: 443,
+            dst_port: 37400,
+            seq: 9000,
+            ack: 500,
+            flags: 0x18,
+            window: 65535,
+        },
+        b"midstream-server-data",
+    ));
+    // Gateway ARP op=1 probe to Source 3 (must NOT turn Source 3 into TrafficRole::Both!)
+    push_frame(build_ethernet_frame(
+        gw_mac,
+        [0xff; 6],
+        0x0806,
+        &build_arp_payload(1, gw_mac, gw_ip, [0; 6], src3),
+    ));
+
+    // Source 4 -> IoT cloud MQTT 1883 + server reply
+    push_frame(make_eth_mac_tcp(
+        src4_mac,
+        gw_mac,
+        src4,
+        iot_ip,
+        TcpOpts {
+            src_port: 51014,
+            dst_port: 1883,
+            seq: 1,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+        },
+        &[],
+    ));
+    push_frame(make_eth_mac_tcp(
+        gw_mac,
+        src4_mac,
+        iot_ip,
+        src4,
+        TcpOpts {
+            src_port: 1883,
+            dst_port: 51014,
+            seq: 20,
+            ack: 2,
+            flags: 0x12,
+            window: 65535,
+        },
+        &[],
+    ));
+
+    // Source 5 -> Netflix TLS + reply
+    push_frame(make_eth_mac_tcp(
+        src5_mac,
+        gw_mac,
+        src5,
+        nf_ip,
+        TcpOpts {
+            src_port: 51015,
+            dst_port: 443,
+            seq: 1,
+            ack: 0,
+            flags: 0x18,
+            window: 65535,
+        },
+        &nf_ch,
+    ));
+
+    // All 5 sources query the shared DNS destination 1.1.1.1 (with DNS responses)
+    for (idx, (smac, sip)) in [
+        (src1_mac, src1),
+        (src2_mac, src2),
+        (src3_mac, src3),
+        (src4_mac, src4),
+        (src5_mac, src5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sport = 42000 + (idx as u16);
+        let q = build_dns_query(0x100 + (idx as u16), "shared.example.net", 1);
+        let r = build_dns_a_response(0x100 + (idx as u16), "shared.example.net", yt_ip);
+        push_frame(make_eth_mac_udp(
+            smac, gw_mac, sip, shared_dns, sport, 53, &q,
+        ));
+        push_frame(make_eth_mac_udp(
+            gw_mac, smac, shared_dns, sip, 53, sport, &r,
+        ));
+    }
+
+    let pcap_path = dir.path().join("multi_device_topo.pcap");
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+
+    let (ui_tx, ui_rx) = bounded(16);
+    let source = OfflinePcapSource::from_path(&pcap_path).expect("open");
+    let _report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: false,
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("pipeline");
+
+    let mut snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        snap = Some(s);
+    }
+    let snap = snap.expect("ui snapshot");
+    let topo = &snap.topology;
+
+    assert_eq!(
+        topo.source_count, 5,
+        "expected exact 5 sources, got {topo:?}"
+    );
+    assert_eq!(topo.destination_count, 6, "expected 6 destinations");
+    assert_eq!(topo.gateway_count, 1, "expected 1 gateway");
+    assert_eq!(
+        topo.bidirectional_count, 0,
+        "replies and ARP probes must NOT produce false Both nodes"
+    );
+    assert_eq!(topo.source_mappings.len(), 5);
+    for sm in &topo.source_mappings {
+        assert_eq!(sm.source_role, TrafficRole::Source);
+        assert_eq!(
+            sm.destinations.len(),
+            2,
+            "each source talks to 2 destinations (its target + shared DNS), got {:?}",
+            sm.destinations
+        );
+    }
+
+    let n_src3 = topo
+        .nodes
+        .iter()
+        .find(|n| n.id == "192.168.29.13")
+        .expect("src3");
+    assert_eq!(n_src3.role, TrafficRole::Source);
+    assert_eq!(n_src3.category, DeviceCategory::Workstation);
+
+    let n_gh = topo
+        .nodes
+        .iter()
+        .find(|n| n.id == "140.82.114.25")
+        .expect("gh");
+    assert_eq!(n_gh.role, TrafficRole::Destination);
+    assert!(
+        n_gh.mac.is_none(),
+        "public server must never get gateway router MAC stamped onto it"
+    );
+
+    let n_gw = topo
+        .nodes
+        .iter()
+        .find(|n| n.id == "192.168.29.1")
+        .expect("gw");
+    assert_eq!(n_gw.role, TrafficRole::Gateway);
+    assert_eq!(n_gw.category, DeviceCategory::Gateway);
+
+    // Check DOT generation, escaping, constraint=false on return edges, and Graphviz compilation
+    let mut dot_snap = topo.clone();
+    dot_snap
+        .edges
+        .push(pktwatch::incident::topology::TopologyEdge {
+            src_id: "140.82.114.25".to_string(),
+            dst_id: "192.168.29.13".to_string(),
+            packets: 1,
+            bytes: 60,
+            protocols: vec!["TCP".to_string()],
+            top_ports: vec![37400],
+            top_sni: Some("evil\"<inj>{a|b}".to_string()),
+            pqc_status: None,
+            max_severity: None,
+            last_seen_ns: 2_000_000_000,
+            active_recent: true,
+        });
+    let full_dot = dot_snap.to_dot();
+    assert!(full_dot.starts_with("digraph pktwatch_network {"));
+    assert!(full_dot.contains("subgraph cluster_sources"));
+    assert!(full_dot.contains("subgraph cluster_gateway"));
+    assert!(full_dot.contains("subgraph cluster_destinations"));
+    assert!(full_dot.contains("constraint=false"));
+    assert!(full_dot.contains("\\\"\\<inj\\>\\{a\\|b\\}"));
+
+    for tool in ["/usr/bin/dot", "/usr/bin/twopi"] {
+        if Path::new(tool).exists() {
+            let mut child = std::process::Command::new(tool)
+                .arg("-Tsvg")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn graphviz");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(full_dot.as_bytes())
+                .expect("write dot");
+            let out = child.wait_with_output().expect("wait");
+            assert!(
+                out.status.success(),
+                "{tool} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("<svg"));
+        }
+    }
+
+    // Bounded capacity verification (>256 nodes, >512 edges)
+    let mut bounded_topo = NetworkTopology::new();
+    let mut analyzer = pktwatch::decode::analyzer::ProtocolAnalyzer::default();
+    for i in 0..600u16 {
+        let a = ((i / 250) + 1) as u8;
+        let b = ((i % 250) + 1) as u8;
+        let raw = RawPacket {
+            index: u64::from(i) + 1,
+            timestamp_ns: i64::from(i) * 1_000_000,
+            link_type: LinkType::Ethernet,
+            orig_len: 54,
+            data: make_eth_mac_tcp(
+                src1_mac,
+                gw_mac,
+                Ipv4Addr::new(10, 2, a, b),
+                Ipv4Addr::new(93, 184, a, b),
+                TcpOpts {
+                    src_port: 40000 + i,
+                    dst_port: 443,
+                    seq: 1,
+                    ack: 0,
+                    flags: 0x02,
+                    window: 65535,
+                },
+                &[],
+            ),
+            interface: Some("eth0".to_string()),
+        };
+        let dec = dissect_packet(&raw).expect("dissect");
+        let an = analyzer.process_packet(dec);
+        bounded_topo.observe(&an, None);
+    }
+    assert!(bounded_topo.node_count() <= MAX_TOPOLOGY_NODES);
+    assert!(bounded_topo.edge_count() <= MAX_TOPOLOGY_EDGES);
+
+    // TUI Tab 6 & Inspector [2]/[3] checks at 80x24 and 160x45
+    let tui_ev_dir = dir.path().join("tui_ev");
+    let mut app =
+        AppState::new(snap.clone(), None).with_runtime_context(tui_ev_dir.clone(), false, None);
+    app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, Tab::NetworkMap);
+
+    for (w, h) in [(80u16, 24u16), (160u16, 45u16)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("tb");
+        term.draw(|f| render(f, &mut app)).expect("render tab6");
+    }
+
+    // Wrap across all 6 tabs via Tab and BackTab
+    app.active_tab = Tab::Packets;
+    for expected in [
+        Tab::Alerts,
+        Tab::Flows,
+        Tab::Pqc,
+        Tab::Beacons,
+        Tab::NetworkMap,
+        Tab::Packets,
+    ] {
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.active_tab, expected);
+    }
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(app.active_tab, Tab::NetworkMap);
+
+    // Toggle layout, cycle filter, switch focus, check destinations list, jump to Inspector
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert_eq!(app.netmap_layout, NetworkLayoutMode::RadialHub);
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.netmap_filter, NetworkRoleFilter::SourcesOnly);
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.netmap_focus, NetworkPaneFocus::Interactions);
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(app.netmap_focus, NetworkPaneFocus::Nodes);
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(tui_ev_dir.join("network_full.dot").exists());
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    if Path::new("/usr/bin/dot").exists() || Path::new("/usr/bin/twopi").exists() {
+        assert!(tui_ev_dir.join("network_full.svg").exists());
+    }
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Tree));
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert!(app.inspector_dot_visual);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert!(!app.inspector_dot_visual);
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert_eq!(app.inspector_scope, InspectorScope::FullScope);
+
+    // Verify --web endpoints: /api/snapshot.json and /api/topology.dot and /
+    let web_stop = Arc::new(AtomicBool::new(false));
+    let init_json = serde_json::to_string(&snap).expect("json");
+    let mut web = WebServerHandle::start(0, init_json, Arc::clone(&web_stop)).expect("web");
+
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect snapshot");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(
+            b"GET /api/snapshot.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let val: serde_json::Value = serde_json::from_str(body).expect("valid snapshot json");
+        assert_eq!(val["topology"]["source_count"], 5);
+        assert_eq!(val["topology"]["destination_count"], 6);
+        assert!(val["topology"]["nodes"]
+            .as_array()
+            .is_some_and(|a| a.len() == 12));
+        assert!(val["topology"]["edges"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+        assert!(val["topology"]["source_mappings"]
+            .as_array()
+            .is_some_and(|a| a.len() == 5));
+    }
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect dot");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(
+            b"GET /api/topology.dot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("digraph pktwatch_network"));
+        assert!(resp.contains("subgraph cluster_sources"));
+        assert!(resp.contains("subgraph cluster_gateway"));
+        assert!(resp.contains("subgraph cluster_destinations"));
+    }
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect html");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut html = String::new();
+        s.read_to_string(&mut html).unwrap();
+        assert!(html.contains("Full-Scope Network"));
+        assert!(html.contains("Per-Flow Focus"));
+        assert!(html.contains("/api/topology.dot"));
+        assert!(html.contains("textContent"));
+        assert!(
+            !html.contains("innerHTML"),
+            "must use strict DOM APIs without innerHTML"
+        );
+    }
+    web.stop();
+}
+
+#[test]
+fn phase5_consolidated_inspector_dns_beacon_exclusions_l2_and_keepalive_pipeline() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use pktwatch::ui::web::WebServerHandle;
+    use pktwatch::ui::{InspectorTab, UiMode};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    let dir = TempDir::new().expect("tempdir");
+    let gw_mac = [0x00, 0x00, 0x0c, 0xaa, 0xbb, 0x01];
+    let local_mac = [0xa4, 0x83, 0xe7, 0x00, 0x00, 0x22];
+    let remote_lan_mac = [0x00, 0x02, 0xb3, 0x00, 0x00, 0x86];
+    let cast_mac = [0x3c, 0x5a, 0xb4, 0x00, 0x00, 0x71];
+
+    let local_ip = Ipv4Addr::new(192, 168, 29, 123);
+    let remote_lan_ip = Ipv4Addr::new(192, 168, 29, 86);
+    let cast_ip = Ipv4Addr::new(192, 168, 29, 71);
+    let ext_ip = Ipv4Addr::new(198, 51, 100, 77);
+    let dns_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let mdns_ip = Ipv4Addr::new(224, 0, 0, 251);
+    let ssdp_ip = Ipv4Addr::new(239, 255, 255, 250);
+
+    let mut cfg = Config::default();
+    cfg.baseline.enabled_in_live = true;
+    cfg.baseline.enabled_in_replay = true;
+    cfg.baseline.learning_window_secs = 0; // immediate new-MAC alert after warmup=0s
+
+    let mut raw_frames: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut ts = 1_000_000_000i64;
+
+    // 1. Baseline ARP so first-seen remote LAN MAC triggers BASELINE_NEW_MAC (L2-only dst_ip=0.0.0.0)
+    raw_frames.push((
+        ts,
+        build_ethernet_frame(
+            [0xff; 6],
+            remote_lan_mac,
+            0x0806,
+            &build_arp_payload(1, remote_lan_mac, remote_lan_ip, [0; 6], local_ip),
+        ),
+    ));
+    ts += 100_000_000;
+
+    // 2. DNS response mapping ONLY "tracker.c2.test" -> 198.51.100.77 (must NOT bleed onto 192.168.29.71!)
+    let dns_resp = build_dns_a_response(0x4242, "tracker.c2.test", ext_ip);
+    raw_frames.push((
+        ts,
+        make_eth_mac_udp(gw_mac, local_mac, dns_ip, local_ip, 53, 53111, &dns_resp),
+    ));
+    ts += 100_000_000;
+
+    // 3. Periodic multicast mDNS, SSDP, and port-8009 Cast traffic (12 bursts over 110s) -> NEVER flagged as beacon
+    for i in 0..12i64 {
+        let t = ts + i * 10_000_000_000;
+        raw_frames.push((
+            t,
+            make_eth_mac_udp(
+                remote_lan_mac,
+                [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb],
+                remote_lan_ip,
+                mdns_ip,
+                5353,
+                5353,
+                b"\x00\x00\x84\x00\x00\x00\x00\x00",
+            ),
+        ));
+        raw_frames.push((
+            t + 1_000_000,
+            make_eth_mac_udp(
+                local_mac,
+                [0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa],
+                local_ip,
+                ssdp_ip,
+                40000,
+                1900,
+                b"M-SEARCH * HTTP/1.1\r\n",
+            ),
+        ));
+        raw_frames.push((
+            t + 2_000_000,
+            make_eth_mac_tcp(
+                local_mac,
+                cast_mac,
+                local_ip,
+                cast_ip,
+                TcpOpts {
+                    src_port: 52000,
+                    dst_port: 8009,
+                    seq: 1 + u32::try_from(i).unwrap_or(0) * 16,
+                    ack: 1,
+                    flags: 0x18,
+                    window: 65535,
+                },
+                b"CAST_PING_PACKET",
+            ),
+        ));
+    }
+
+    // 4. TCP connection to external 198.51.100.77:443 with outbound RTT (~25ms), Keep-Alive, peer reply, and true DupACK
+    let tcp_ts = ts + 130_000_000_000;
+    // SYN (c->s)
+    raw_frames.push((
+        tcp_ts,
+        make_eth_mac_tcp(
+            local_mac,
+            gw_mac,
+            local_ip,
+            ext_ip,
+            TcpOpts {
+                src_port: 55000,
+                dst_port: 443,
+                seq: 1000,
+                ack: 0,
+                flags: 0x02,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    // SYN-ACK (+25ms)
+    raw_frames.push((
+        tcp_ts + 25_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5000,
+                ack: 1001,
+                flags: 0x12,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    // Outbound client data "HELLO" -> Server ACK (+25ms)
+    raw_frames.push((
+        tcp_ts + 30_000_000,
+        make_eth_mac_tcp(
+            local_mac,
+            gw_mac,
+            local_ip,
+            ext_ip,
+            TcpOpts {
+                src_port: 55000,
+                dst_port: 443,
+                seq: 1001,
+                ack: 5001,
+                flags: 0x18,
+                window: 65535,
+            },
+            b"HELLO",
+        ),
+    ));
+    raw_frames.push((
+        tcp_ts + 55_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5001,
+                ack: 1006,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    // Inbound server data -> kernel ACK (+50us) must NOT drop SRTT to sub-ms!
+    raw_frames.push((
+        tcp_ts + 80_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5001,
+                ack: 1006,
+                flags: 0x18,
+                window: 65535,
+            },
+            b"SERVER_DATA",
+        ),
+    ));
+    raw_frames.push((
+        tcp_ts + 80_050_000,
+        make_eth_mac_tcp(
+            local_mac,
+            gw_mac,
+            local_ip,
+            ext_ip,
+            TcpOpts {
+                src_port: 55000,
+                dst_port: 443,
+                seq: 1006,
+                ack: 5012,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    // 0-byte Keep-Alive probe (seq=1005 == next_seq-1) -> Peer Reply ACK -> Genuine DupACK
+    raw_frames.push((
+        tcp_ts + 200_000_000,
+        make_eth_mac_tcp(
+            local_mac,
+            gw_mac,
+            local_ip,
+            ext_ip,
+            TcpOpts {
+                src_port: 55000,
+                dst_port: 443,
+                seq: 1005,
+                ack: 5012,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    raw_frames.push((
+        tcp_ts + 225_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5012,
+                ack: 1006,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+    raw_frames.push((
+        tcp_ts + 250_000_000,
+        make_eth_mac_tcp(
+            gw_mac,
+            local_mac,
+            ext_ip,
+            local_ip,
+            TcpOpts {
+                src_port: 443,
+                dst_port: 55000,
+                seq: 5012,
+                ack: 1006,
+                flags: 0x10,
+                window: 65535,
+            },
+            &[],
+        ),
+    ));
+
+    let packets: std::collections::VecDeque<RawPacket> = raw_frames
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, data))| RawPacket {
+            index: u64::try_from(i + 1).unwrap_or(1),
+            timestamp_ns: t,
+            link_type: LinkType::Ethernet,
+            interface: Some("wlan0".to_string()),
+            orig_len: u32::try_from(data.len()).unwrap_or(0),
+            data,
+        })
+        .collect();
+
+    let source = VecPacketSource {
+        link_type: LinkType::Ethernet,
+        packets,
+    };
+    let (ui_tx, ui_rx) = bounded(64);
+    let report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            config: cfg,
+            evidence_dir: dir.path().join("ev_p5"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: false,
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("phase5 pipeline");
+
+    let mut snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        snap = Some(s);
+    }
+    let snap = snap.expect("ui snapshot");
+
+    // Verify multicast / LAN discovery ports produced ZERO beacon alerts or evaluations
+    assert!(
+        report
+            .alerts
+            .iter()
+            .all(|a| a.rule_id != "C2_BEACON_SUSPECTED"),
+        "multicast/1900/5353/8009 must never fire C2_BEACON_SUSPECTED, got {:?}",
+        report.alerts
+    );
+    assert!(snap.beacons.is_empty());
+
+    // Verify L2 BASELINE_NEW_MAC exists cleanly and cast flow didn't get DNS bleed
+    let mac_alert = snap
+        .alerts
+        .iter()
+        .find(|a| a.rule_id == "BASELINE_NEW_MAC")
+        .expect("BASELINE_NEW_MAC alert");
+    assert_eq!(mac_alert.dns_domain, None);
+    assert!(!mac_alert.to_dot().contains("0.0.0.0:0"));
+
+    // Verify KEEP-ALIVE surfaced in Packet Info, DupACK preserved on true DupACK, and RTT stayed ~25ms (not 50us)
+    assert!(snap.packets.iter().any(|p| p.info.contains("[KEEP-ALIVE]")));
+    assert!(snap.packets.iter().any(|p| p.info.contains("[DUP-ACK]")));
+    let ext_flow = snap
+        .flows
+        .iter()
+        .find(|f| f.server_ip == IpAddr::V4(ext_ip) && f.server_port == 443)
+        .expect("ext flow");
+    assert_eq!(ext_flow.srtt_ns, Some(25_000_000));
+    assert_eq!(ext_flow.duplicate_acks, 1);
+
+    // Verify consolidated 4-tab Inspector + Tab 6 UI rendering
+    let mut app = AppState::new(snap.clone(), None);
+    app.active_tab = Tab::Packets;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Tree));
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Graph));
+    app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Graph));
+
+    // Verify web HTML uses L2 clean alert formatting without 0.0.0.0:0 literal
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = WebServerHandle::start(
+        0,
+        serde_json::to_string(&snap).expect("json"),
+        Arc::clone(&stop),
+    )
+    .expect("web");
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut html = String::new();
+        s.read_to_string(&mut html).unwrap();
+        assert!(html.contains("L2 ARP/MAC"));
+    }
+    web.stop();
 }

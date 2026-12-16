@@ -50,7 +50,8 @@ impl RingBuffer {
 
     fn evict(&mut self) {
         while let Some(front) = self.packets.front() {
-            let age_exceeded = self.newest_ts_ns.saturating_sub(front.timestamp_ns) > self.max_age_ns;
+            let age_exceeded =
+                self.newest_ts_ns.saturating_sub(front.timestamp_ns) > self.max_age_ns;
             let bytes_exceeded = self.current_bytes > self.max_bytes;
             if age_exceeded || bytes_exceeded {
                 if let Some(removed) = self.packets.pop_front() {
@@ -82,7 +83,12 @@ impl RingBuffer {
         self.max_age_ns
     }
 
-    pub fn snapshot_window<F>(&self, from_ts_ns: i64, to_ts_ns: i64, mut predicate: F) -> Vec<RawPacket>
+    pub fn snapshot_window<F>(
+        &self,
+        from_ts_ns: i64,
+        to_ts_ns: i64,
+        mut predicate: F,
+    ) -> Vec<RawPacket>
     where
         F: FnMut(&RawPacket) -> bool,
     {
