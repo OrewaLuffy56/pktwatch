@@ -74,19 +74,98 @@ jobs:
           RUST_BACKTRACE: "full"
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          cargo test
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::warning::cargo test failed on Windows ($LASTEXITCODE); re-running pipeline_integration serially with --nocapture to identify the failing/crashing test"
-            cargo test --test pipeline_integration -- --test-threads=1 --nocapture
-            $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-            if (Test-Path $cdb) {
-              $exe = Get-ChildItem -Path 'target\debug\deps' -Filter 'pipeline_integration-*.exe' -File -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending |
-                Select-Object -First 1 -ExpandProperty FullName
-              if ($exe) {
-                Write-Host "::warning::Running cdb debugger on $exe"
-                & $cdb -G -o -c "g; r; .ecxr; kb 30; lm; q" $exe --test-threads=1 --nocapture
+          cargo test --lib
+          $libExit = $LASTEXITCODE
+          $libExe = Get-ChildItem -Path 'target\debug\deps' -Filter 'pktwatch-*.exe' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          cargo test --bins
+          $binExit = $LASTEXITCODE
+          $binExe = Get-ChildItem -Path 'target\debug\deps' -Filter 'pktwatch-*.exe' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          cargo test --test pipeline_integration -- --test-threads=1 --nocapture
+          $intExit = $LASTEXITCODE
+          $intExe = Get-ChildItem -Path 'target\debug\deps' -Filter 'pipeline_integration-*.exe' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          if ($libExit -ne 0 -or $binExit -ne 0 -or $intExit -ne 0) {
+            Write-Host "::warning::Windows tests failed (lib=$libExit, bin=$binExit, pipeline_integration=$intExit)"
+
+            $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
+            if (-not $dumpbin) {
+              $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+              if (Test-Path $vswhere) {
+                $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+                if ($vsPath) {
+                  $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.DirectoryName -like '*\Hostx64\x64' } |
+                    Select-Object -First 1 -ExpandProperty FullName
+                }
               }
+            }
+
+            if ($dumpbin) {
+              if ($libExit -ne 0 -and $libExe) {
+                Write-Host "=== dumpbin /dependents ($libExe) ==="
+                & $dumpbin /dependents $libExe
+              }
+              if ($binExit -ne 0 -and $binExe) {
+                Write-Host "=== dumpbin /dependents ($binExe) ==="
+                & $dumpbin /dependents $binExe
+              }
+              if ($intExit -ne 0 -and $intExe) {
+                Write-Host "=== dumpbin /dependents ($intExe) ==="
+                & $dumpbin /dependents $intExe
+              }
+            } else {
+              Write-Host "::warning::dumpbin.exe not found"
+            }
+
+            $cdb = (Get-Command cdb.exe -ErrorAction SilentlyContinue).Source
+            foreach ($cand in @(
+              'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe',
+              'C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe'
+            )) {
+              if (-not $cdb -and (Test-Path $cand)) { $cdb = $cand }
+            }
+            if (-not $cdb) {
+              try {
+                Write-Host "::warning::cdb.exe not found; attempting best-effort Windows Desktop Debuggers install"
+                $winsdk = "$env:TEMP\winsdksetup.exe"
+                Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2120843" -OutFile $winsdk -UseBasicParsing -TimeoutSec 60
+                $proc = Start-Process -FilePath $winsdk -ArgumentList "/features", "OptionId.WindowsDesktopDebuggers", "/q", "/norestart" -Wait -PassThru
+                Write-Host "winsdksetup.exe exited with $($proc.ExitCode)"
+              } catch {
+                Write-Host "::warning::best-effort cdb.exe install failed: $_"
+              }
+              foreach ($cand in @(
+                'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe',
+                'C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe'
+              )) {
+                if (-not $cdb -and (Test-Path $cand)) { $cdb = $cand }
+              }
+            }
+
+            if ($cdb) {
+              $cdbCmd = "g; r; .ecxr; !analyze -v; kb 40; lm; q"
+              if ($libExit -ne 0 -and $libExe) {
+                Write-Host "=== cdb trace: $libExe ==="
+                & $cdb -G -o -c $cdbCmd $libExe
+              }
+              if ($binExit -ne 0 -and $binExe) {
+                Write-Host "=== cdb trace: $binExe ==="
+                & $cdb -G -o -c $cdbCmd $binExe
+              }
+              if ($intExit -ne 0 -and $intExe) {
+                Write-Host "=== cdb trace: $intExe ==="
+                & $cdb -G -o -c $cdbCmd $intExe --test-threads=1 --nocapture
+              }
+            } else {
+              Write-Host "::warning::cdb.exe still unavailable after best-effort install"
             }
             exit 1
           }

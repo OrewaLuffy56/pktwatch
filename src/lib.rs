@@ -103,7 +103,10 @@ pub fn run_source_pipeline(
         config.backpressure_policy,
     );
 
-    let mut ring = RingBuffer::new(config.ring_max_age_ns, config.ring_max_bytes);
+    let mut ring = Box::new(RingBuffer::new(
+        config.ring_max_age_ns,
+        config.ring_max_bytes,
+    ));
     let mut decoded_packets: u64 = 0;
     let mut decode_errors: u64 = 0;
 
@@ -154,7 +157,7 @@ pub fn replay_pcap_with_protocol_analysis(
 ) -> Result<ProtocolReplayReport, PipelineError> {
     let source = Box::new(OfflinePcapSource::from_path(path)?);
     let stop = Arc::new(AtomicBool::new(false));
-    let mut analyzer = ProtocolAnalyzer::new(ReassemblerConfig::default());
+    let mut analyzer = Box::new(ProtocolAnalyzer::new(ReassemblerConfig::default()));
     let mut analyses = Vec::new();
 
     let pipeline =

@@ -8,17 +8,15 @@ fn main() {
     let is_msvc = env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() == Some("msvc");
 
     if is_windows && is_msvc {
-        // Ensure Windows binaries and test harnesses receive a 4 MiB main-thread stack.
-        println!("cargo:rustc-link-arg-bins=/STACK:4194304");
-        println!("cargo:rustc-link-arg-tests=/STACK:4194304");
+        // Apply linker flags to all targets built by this crate (--lib tests, --bin, and [[test]])
+        // without setting global RUSTFLAGS that pollute upstream dependency crates/proc-macros.
+        println!("cargo:rustc-link-arg=/STACK:4194304");
 
         if env::var_os("CARGO_FEATURE_LIVE_CAPTURE").is_some() {
-            // Scope delay-loading to final pktwatch executables and test binaries rather than
-            // global RUSTFLAGS so dependency crates and proc-macros are never polluted.
-            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:wpcap.dll");
-            println!("cargo:rustc-link-arg-bins=delayimp.lib");
-            println!("cargo:rustc-link-arg-tests=/DELAYLOAD:wpcap.dll");
-            println!("cargo:rustc-link-arg-tests=delayimp.lib");
+            // Delay-load wpcap.dll cleanly so offline CLI/unit/integration runs never fail
+            // at process startup with STATUS_DLL_NOT_FOUND when Npcap runtime is absent.
+            println!("cargo:rustc-link-arg=/DELAYLOAD:wpcap.dll");
+            println!("cargo:rustc-link-arg=delayimp.lib");
         }
     }
 }
