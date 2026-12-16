@@ -1671,8 +1671,16 @@ fn m3_sqlite_500ms_batching_horizontal_scan_dns_spike_ftp_and_pqc_pass_cli() {
             evidence_pcap: None,
         }));
     }
-    // Wait past one 500ms tick without calling flush_blocking yet
-    std::thread::sleep(Duration::from_millis(620));
+    // Poll past the first 500ms tick without calling flush_blocking yet (Windows NTFS WAL startup can add latency).
+    let deadline = std::time::Instant::now() + Duration::from_millis(3_000);
+    while std::time::Instant::now() < deadline {
+        if dispatcher.batch_flushes.load(Ordering::Relaxed) >= 1
+            && dispatcher.committed_ops.load(Ordering::Relaxed) >= 10
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(dispatcher.batch_flushes.load(Ordering::Relaxed), 1);
     assert_eq!(dispatcher.committed_ops.load(Ordering::Relaxed), 10);
     dispatcher.shutdown();

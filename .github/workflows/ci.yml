@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   fmt:
@@ -35,6 +36,8 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v2-noinc-${{ runner.os }}"
 
       - name: Install libpcap (Linux)
         if: runner.os == 'Linux'
@@ -53,7 +56,6 @@ jobs:
           }
           Expand-Archive -Path $zip -DestinationPath "C:\npcap-sdk" -Force
           "LIB=C:\npcap-sdk\Lib\x64;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RUSTFLAGS=-C link-arg=/DELAYLOAD:wpcap.dll -C link-arg=delayimp.lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
@@ -68,17 +70,31 @@ jobs:
       - name: Test (default features, Windows diagnostics)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          RUST_BACKTRACE: "full"
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           cargo test
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::warning::cargo test failed on Windows ($LASTEXITCODE); re-running pipeline_integration serially with --nocapture to identify the failing/crashing test"
             cargo test --test pipeline_integration -- --test-threads=1 --nocapture
+            $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+            if (Test-Path $cdb) {
+              $exe = Get-ChildItem -Path 'target\debug\deps' -Filter 'pipeline_integration-*.exe' -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+              if ($exe) {
+                Write-Host "::warning::Running cdb debugger on $exe"
+                & $cdb -G -o -c "g; r; .ecxr; kb 30; lm; q" $exe --test-threads=1 --nocapture
+              }
+            }
             exit 1
           }
 
       - name: Test (--no-default-features)
         if: ${{ !cancelled() }}
+        env:
+          RUST_BACKTRACE: "full"
         run: cargo test --no-default-features
 
       - name: Build release
