@@ -1,11 +1,12 @@
 use std::cmp::min;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Rectangle};
+use ratatui::widgets::canvas::{Canvas, Circle, Line as CanvasLine, Rectangle};
 use ratatui::widgets::{
     BarChart, Block, BorderType, Borders, Cell, Gauge, List, ListItem, ListState, Paragraph, Row,
     Sparkline, Table, TableState, Tabs, Wrap,
@@ -16,10 +17,12 @@ use crate::config::Severity;
 use crate::decode::pqc::PqcAuditStatus;
 use crate::decode::ByteSpan;
 use crate::incident::storyboard::IncidentStoryboard;
+use crate::incident::topology::{NetworkTopologySnapshot, TopologyEdge, TopologyNode, TrafficRole};
 use crate::incident::StreamDirection;
 use crate::ui::{
     format_bytes, format_rtt, group_pqc_sessions, read_default_gateway_linux, AppState,
-    InspectorTab, PacketRowSnapshot, StreamDisplayMode, Tab, TreeCursorItem, UiMode,
+    InspectorScope, InspectorTab, NetworkLayoutMode, NetworkPaneFocus, NetworkRoleFilter,
+    PacketRowSnapshot, StreamDisplayMode, Tab, TreeCursorItem, UiMode,
 };
 
 // Catppuccin Mocha Dark RGB Palette
@@ -137,6 +140,7 @@ fn render_dashboard(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         Tab::Flows => render_flows_tab(frame, body_area, state),
         Tab::Pqc => render_pqc_tab(frame, body_area, state),
         Tab::Beacons => render_beacons_tab(frame, body_area, state),
+        Tab::NetworkMap => render_network_map_tab(frame, body_area, state),
     }
 
     render_footer(frame, footer_area, state, compact);
@@ -299,7 +303,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, compact: b
 }
 
 fn render_tabs(frame: &mut Frame<'_>, area: Rect, state: &mut AppState, compact: bool) {
-    let narrow = area.width < 102;
+    let narrow = area.width < 120;
     let labels: Vec<String> = Tab::ALL
         .iter()
         .map(|&t| {
@@ -403,35 +407,60 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, compact: b
             ));
         }
         spans.push(Span::styled(
-            " 1-5/Tab",
+            " 1-6/Tab",
             Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(":Tabs ", Style::default().fg(TEXT_DIM)));
-        spans.push(Span::styled(
-            "/",
-            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(":Filter ", Style::default().fg(TEXT_DIM)));
-        spans.push(Span::styled(
-            "F",
-            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(":Quick ", Style::default().fg(TEXT_DIM)));
-        spans.push(Span::styled(
-            "x",
-            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(":Export ", Style::default().fg(TEXT_DIM)));
+        if state.active_tab == Tab::NetworkMap {
+            spans.push(Span::styled(
+                "l",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(":Layout ", Style::default().fg(TEXT_DIM)));
+            spans.push(Span::styled(
+                "f",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(":Filter ", Style::default().fg(TEXT_DIM)));
+            spans.push(Span::styled(
+                "←/→",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(":Pane ", Style::default().fg(TEXT_DIM)));
+            spans.push(Span::styled(
+                "y/s/g",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(":DOT/SVG ", Style::default().fg(TEXT_DIM)));
+        } else {
+            spans.push(Span::styled(
+                "/",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(":Filter ", Style::default().fg(TEXT_DIM)));
+            spans.push(Span::styled(
+                "F",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(":Quick ", Style::default().fg(TEXT_DIM)));
+            spans.push(Span::styled(
+                "x",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(":Export ", Style::default().fg(TEXT_DIM)));
+        }
         spans.push(Span::styled(
             "Enter",
             Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(":Inspect ", Style::default().fg(TEXT_DIM)));
-        spans.push(Span::styled(
-            "p",
-            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(":Preview ", Style::default().fg(TEXT_DIM)));
+        if state.active_tab != Tab::NetworkMap {
+            spans.push(Span::styled(
+                "p",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(":Preview ", Style::default().fg(TEXT_DIM)));
+        }
         spans.push(Span::styled(
             "q",
             Style::default().fg(CRIMSON).add_modifier(Modifier::BOLD),
@@ -1594,6 +1623,795 @@ fn render_beacons_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 }
 
 // ============================================================================
+// TAB 6: FULL-SCOPE NETWORK MAP (Src -> Dst Separation + Radial Hub)
+// ============================================================================
+
+fn role_color(role: TrafficRole) -> Color {
+    match role {
+        TrafficRole::Source => CYAN,
+        TrafficRole::Gateway => AMBER,
+        TrafficRole::Both => MAUVE,
+        TrafficRole::Destination => BLUE,
+    }
+}
+
+fn edge_highlight_color(edge: &TopologyEdge) -> Color {
+    match edge.max_severity {
+        Some(Severity::Critical) => CRIMSON,
+        Some(Severity::Warn) => AMBER,
+        _ => match edge.pqc_status {
+            Some(PqcAuditStatus::PqcProtected) => EMERALD,
+            Some(PqcAuditStatus::PqcDowngrade) => PEACH,
+            Some(PqcAuditStatus::ObsoleteDraftPqc) => CRIMSON,
+            _ if edge.active_recent => CYAN,
+            _ => BLUE,
+        },
+    }
+}
+
+fn select_column_nodes<'a>(
+    nodes: &[&'a TopologyNode],
+    max_items: usize,
+    selected_id: Option<&str>,
+) -> (Vec<&'a TopologyNode>, usize) {
+    let mut out: Vec<&'a TopologyNode> = Vec::with_capacity(max_items.min(nodes.len()));
+    for &n in nodes.iter().take(max_items) {
+        out.push(n);
+    }
+    if let Some(sel_id) = selected_id {
+        if !out.iter().any(|n| n.id == sel_id) {
+            if let Some(&sel_node) = nodes.iter().find(|n| n.id == sel_id) {
+                if !out.is_empty() {
+                    let last = out.len().saturating_sub(1);
+                    if let Some(slot) = out.get_mut(last) {
+                        *slot = sel_node;
+                    }
+                } else {
+                    out.push(sel_node);
+                }
+            }
+        }
+    }
+    let overflow = nodes.len().saturating_sub(out.len());
+    (out, overflow)
+}
+
+type AnchorPair = ((f64, f64), (f64, f64));
+
+struct TopologyCanvasOpts<'a> {
+    topo: &'a NetworkTopologySnapshot,
+    layout: NetworkLayoutMode,
+    filter: NetworkRoleFilter,
+    selected_node_id: Option<&'a str>,
+    active_border: bool,
+    title: String,
+}
+
+fn render_topology_canvas(frame: &mut Frame<'_>, area: Rect, opts: TopologyCanvasOpts<'_>) {
+    let TopologyCanvasOpts {
+        topo,
+        layout,
+        filter,
+        selected_node_id,
+        active_border,
+        title,
+    } = opts;
+    if topo.nodes.is_empty() {
+        let empty = Paragraph::new(
+            "Waiting for packets to populate the full-scope network map (ARP, IPv4, IPv6, TCP, UDP, QUIC, DNS)...",
+        )
+        .block(panel_block(title, active_border))
+        .wrap(Wrap { trim: true });
+        frame.render_widget(empty, area);
+        return;
+    }
+
+    let inner_w = usize::from(area.width.saturating_sub(2));
+    let inner_h = usize::from(area.height.saturating_sub(2));
+    let max_per_col = (inner_h / 3).clamp(3, 8);
+    let box_chars = (inner_w.saturating_mul(24) / 100).saturating_sub(3).max(8);
+    let mid_chars = (inner_w.saturating_mul(19) / 100).saturating_sub(3).max(7);
+    let radial_chars = (inner_w.saturating_mul(20) / 100).saturating_sub(2).max(8);
+
+    let topo_owned = topo.clone();
+    let sel_owned = selected_node_id.map(|s| s.to_string());
+
+    let canvas = Canvas::default()
+        .block(panel_block(title, active_border))
+        .x_bounds([0.0, 100.0])
+        .y_bounds([0.0, 100.0])
+        .marker(Marker::Braille)
+        .paint(move |ctx| {
+            let dim_edge = Color::Rgb(58, 62, 86);
+            let dim_node = Color::Rgb(92, 96, 122);
+            let node_matches_filter = |role: TrafficRole| -> bool {
+                match filter {
+                    NetworkRoleFilter::All => true,
+                    NetworkRoleFilter::SourcesOnly => {
+                        matches!(role, TrafficRole::Source | TrafficRole::Both)
+                    }
+                    NetworkRoleFilter::DestinationsOnly => {
+                        matches!(role, TrafficRole::Destination | TrafficRole::Both)
+                    }
+                }
+            };
+
+            match layout {
+                NetworkLayoutMode::SrcDstSplit => {
+                    ctx.print(
+                        2.0,
+                        95.0,
+                        Span::styled(
+                            format!("SOURCES ({})", topo_owned.source_count),
+                            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                        ),
+                    );
+                    ctx.print(
+                        39.0,
+                        95.0,
+                        Span::styled(
+                            format!(
+                                "GATEWAY / BOTH ({})",
+                                topo_owned
+                                    .gateway_count
+                                    .saturating_add(topo_owned.bidirectional_count)
+                            ),
+                            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                        ),
+                    );
+                    ctx.print(
+                        72.0,
+                        95.0,
+                        Span::styled(
+                            format!("DESTINATIONS ({})", topo_owned.destination_count),
+                            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+                        ),
+                    );
+
+                    let src_all: Vec<&TopologyNode> = topo_owned
+                        .nodes
+                        .iter()
+                        .filter(|n| n.role == TrafficRole::Source)
+                        .collect();
+                    let mid_all: Vec<&TopologyNode> = topo_owned
+                        .nodes
+                        .iter()
+                        .filter(|n| matches!(n.role, TrafficRole::Gateway | TrafficRole::Both))
+                        .collect();
+                    let dst_all: Vec<&TopologyNode> = topo_owned
+                        .nodes
+                        .iter()
+                        .filter(|n| n.role == TrafficRole::Destination)
+                        .collect();
+
+                    let (src_vis, src_more) =
+                        select_column_nodes(&src_all, max_per_col, sel_owned.as_deref());
+                    let (mid_vis, mid_more) =
+                        select_column_nodes(&mid_all, max_per_col, sel_owned.as_deref());
+                    let (dst_vis, dst_more) =
+                        select_column_nodes(&dst_all, max_per_col, sel_owned.as_deref());
+
+                    struct PlacedBox<'a> {
+                        node: &'a TopologyNode,
+                        x: f64,
+                        y: f64,
+                        w: f64,
+                        h: f64,
+                        anchor_left: (f64, f64),
+                        anchor_right: (f64, f64),
+                        max_chars: usize,
+                    }
+
+                    let mut placed: Vec<PlacedBox<'_>> = Vec::new();
+                    // Collect into a single vector using non-'static lifetimes cleanly
+                    let count_src = src_vis.len();
+                    if count_src > 0 {
+                        let slot_h = 80.0 / (count_src as f64);
+                        let box_h = (slot_h * 0.78).clamp(7.0, 14.0);
+                        for (i, &n) in src_vis.iter().enumerate() {
+                            let cy = 88.0 - slot_h * ((i as f64) + 0.5);
+                            placed.push(PlacedBox {
+                                node: n,
+                                x: 2.0,
+                                y: cy - box_h / 2.0,
+                                w: 26.0,
+                                h: box_h,
+                                anchor_left: (2.0, cy),
+                                anchor_right: (28.0, cy),
+                                max_chars: box_chars,
+                            });
+                        }
+                    }
+                    let count_mid = mid_vis.len();
+                    if count_mid > 0 {
+                        let slot_h = 80.0 / (count_mid as f64);
+                        let box_h = (slot_h * 0.78).clamp(7.0, 14.0);
+                        for (i, &n) in mid_vis.iter().enumerate() {
+                            let cy = 88.0 - slot_h * ((i as f64) + 0.5);
+                            placed.push(PlacedBox {
+                                node: n,
+                                x: 39.0,
+                                y: cy - box_h / 2.0,
+                                w: 22.0,
+                                h: box_h,
+                                anchor_left: (39.0, cy),
+                                anchor_right: (61.0, cy),
+                                max_chars: mid_chars,
+                            });
+                        }
+                    }
+                    let count_dst = dst_vis.len();
+                    if count_dst > 0 {
+                        let slot_h = 80.0 / (count_dst as f64);
+                        let box_h = (slot_h * 0.78).clamp(7.0, 14.0);
+                        for (i, &n) in dst_vis.iter().enumerate() {
+                            let cy = 88.0 - slot_h * ((i as f64) + 0.5);
+                            placed.push(PlacedBox {
+                                node: n,
+                                x: 72.0,
+                                y: cy - box_h / 2.0,
+                                w: 26.0,
+                                h: box_h,
+                                anchor_left: (72.0, cy),
+                                anchor_right: (98.0, cy),
+                                max_chars: box_chars,
+                            });
+                        }
+                    }
+
+                    let mut pos_map: HashMap<&str, AnchorPair> =
+                        HashMap::with_capacity(placed.len());
+                    for pb in &placed {
+                        pos_map.insert(pb.node.id.as_str(), (pb.anchor_left, pb.anchor_right));
+                    }
+
+                    // Draw unrelated dimmed edges first, then incident highlighted edges on top
+                    for pass_bright in [false, true] {
+                        for edge in &topo_owned.edges {
+                            let (Some(&(sl, sr)), Some(&(dl, dr))) = (
+                                pos_map.get(edge.src_id.as_str()),
+                                pos_map.get(edge.dst_id.as_str()),
+                            ) else {
+                                continue;
+                            };
+                            let is_incident = sel_owned
+                                .as_deref()
+                                .is_none_or(|sid| edge.src_id == sid || edge.dst_id == sid);
+                            if is_incident != pass_bright {
+                                continue;
+                            }
+                            let (x1, y1, x2, y2) = if sr.0 <= dl.0 {
+                                (sr.0, sr.1, dl.0, dl.1)
+                            } else {
+                                (sl.0, sl.1, dr.0, dr.1)
+                            };
+                            let col = if pass_bright {
+                                edge_highlight_color(edge)
+                            } else {
+                                dim_edge
+                            };
+                            ctx.draw(&CanvasLine::new(x1, y1, x2, y2, col));
+                            if pass_bright {
+                                let tick_dx = if x2 > x1 { -1.3 } else { 1.3 };
+                                ctx.draw(&CanvasLine::new(
+                                    x2,
+                                    y2,
+                                    x2 + tick_dx,
+                                    (y2 + 1.2).min(98.0),
+                                    col,
+                                ));
+                                ctx.draw(&CanvasLine::new(
+                                    x2,
+                                    y2,
+                                    x2 + tick_dx,
+                                    (y2 - 1.2).max(2.0),
+                                    col,
+                                ));
+                            }
+                        }
+                    }
+
+                    for pb in &placed {
+                        let is_sel = sel_owned.as_deref() == Some(pb.node.id.as_str());
+                        let is_incident_peer = sel_owned.as_deref().is_some_and(|sid| {
+                            topo_owned.edges.iter().any(|e| {
+                                (e.src_id == sid && e.dst_id == pb.node.id)
+                                    || (e.dst_id == sid && e.src_id == pb.node.id)
+                            })
+                        });
+                        let visible_by_filter = node_matches_filter(pb.node.role);
+                        let border_col = if is_sel {
+                            AMBER
+                        } else if visible_by_filter && (sel_owned.is_none() || is_incident_peer) {
+                            role_color(pb.node.role)
+                        } else {
+                            dim_node
+                        };
+                        ctx.draw(&Rectangle {
+                            x: pb.x,
+                            y: pb.y,
+                            width: pb.w,
+                            height: pb.h,
+                            color: border_col,
+                        });
+                        let prefix = if is_sel { "▸" } else { "" };
+                        let line1 = format!("{prefix}{} {}", pb.node.role.badge(), pb.node.id);
+                        let sub = pb
+                            .node
+                            .process
+                            .as_ref()
+                            .map(|p| p.comm.as_str())
+                            .or(pb.node.primary_sni.as_deref())
+                            .or(pb.node.vendor.as_deref())
+                            .unwrap_or(pb.node.category.label());
+                        let cy = pb.y + (pb.h / 2.0);
+                        let top_y = if pb.h >= 10.0 { cy + 1.5 } else { cy };
+                        ctx.print(
+                            pb.x + 1.0,
+                            top_y,
+                            Span::styled(
+                                truncate_str(&line1, pb.max_chars),
+                                Style::default()
+                                    .fg(if is_sel { AMBER } else { border_col })
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        );
+                        if pb.h >= 10.0 {
+                            ctx.print(
+                                pb.x + 1.0,
+                                cy - 2.0,
+                                Span::styled(
+                                    truncate_str(sub, pb.max_chars),
+                                    Style::default().fg(if is_sel || is_incident_peer {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_DIM
+                                    }),
+                                ),
+                            );
+                        }
+                    }
+
+                    if src_more > 0 {
+                        ctx.print(
+                            2.0,
+                            2.0,
+                            Span::styled(
+                                format!("+{src_more} more sources"),
+                                Style::default().fg(TEXT_DIM),
+                            ),
+                        );
+                    }
+                    if mid_more > 0 {
+                        ctx.print(
+                            39.0,
+                            2.0,
+                            Span::styled(
+                                format!("+{mid_more} more"),
+                                Style::default().fg(TEXT_DIM),
+                            ),
+                        );
+                    }
+                    if dst_more > 0 {
+                        ctx.print(
+                            72.0,
+                            2.0,
+                            Span::styled(
+                                format!("+{dst_more} more dsts"),
+                                Style::default().fg(TEXT_DIM),
+                            ),
+                        );
+                    }
+                }
+                NetworkLayoutMode::RadialHub => {
+                    let cx = 50.0;
+                    let cy = 50.0;
+                    ctx.draw(&Circle {
+                        x: cx,
+                        y: cy,
+                        radius: 22.0,
+                        color: Color::Rgb(49, 54, 78),
+                    });
+                    ctx.draw(&Circle {
+                        x: cx,
+                        y: cy,
+                        radius: 41.0,
+                        color: Color::Rgb(42, 46, 68),
+                    });
+
+                    let gws: Vec<&TopologyNode> = topo_owned
+                        .nodes
+                        .iter()
+                        .filter(|n| n.role == TrafficRole::Gateway)
+                        .collect();
+                    let inner_all: Vec<&TopologyNode> = topo_owned
+                        .nodes
+                        .iter()
+                        .filter(|n| matches!(n.role, TrafficRole::Source | TrafficRole::Both))
+                        .collect();
+                    let outer_all: Vec<&TopologyNode> = topo_owned
+                        .nodes
+                        .iter()
+                        .filter(|n| n.role == TrafficRole::Destination)
+                        .collect();
+
+                    let (inner_vis, _) = select_column_nodes(&inner_all, 10, sel_owned.as_deref());
+                    let (outer_vis, _) = select_column_nodes(&outer_all, 12, sel_owned.as_deref());
+
+                    let mut coords: HashMap<&str, (f64, f64, &TopologyNode)> = HashMap::new();
+                    for (idx, &gw) in gws.iter().take(2).enumerate() {
+                        let gx = if gws.len() == 1 {
+                            cx
+                        } else if idx == 0 {
+                            cx - 4.0
+                        } else {
+                            cx + 4.0
+                        };
+                        coords.insert(gw.id.as_str(), (gx, cy, gw));
+                    }
+                    if !inner_vis.is_empty() {
+                        let denom = inner_vis.len() as f64;
+                        for (i, &n) in inner_vis.iter().enumerate() {
+                            let theta = (i as f64 / denom) * TAU - FRAC_PI_2;
+                            let nx = cx + 23.0 * theta.cos();
+                            let ny = cy + 21.0 * theta.sin();
+                            coords.insert(n.id.as_str(), (nx, ny, n));
+                        }
+                    }
+                    if !outer_vis.is_empty() {
+                        let denom = outer_vis.len() as f64;
+                        for (i, &n) in outer_vis.iter().enumerate() {
+                            let theta = (i as f64 / denom) * TAU - FRAC_PI_2;
+                            let nx = cx + 42.0 * theta.cos();
+                            let ny = cy + 40.0 * theta.sin();
+                            coords.insert(n.id.as_str(), (nx, ny, n));
+                        }
+                    }
+
+                    for pass_bright in [false, true] {
+                        for edge in &topo_owned.edges {
+                            let (Some(&(x1, y1, _)), Some(&(x2, y2, _))) = (
+                                coords.get(edge.src_id.as_str()),
+                                coords.get(edge.dst_id.as_str()),
+                            ) else {
+                                continue;
+                            };
+                            let is_incident = sel_owned
+                                .as_deref()
+                                .is_none_or(|sid| edge.src_id == sid || edge.dst_id == sid);
+                            if is_incident != pass_bright {
+                                continue;
+                            }
+                            let col = if pass_bright {
+                                edge_highlight_color(edge)
+                            } else {
+                                dim_edge
+                            };
+                            ctx.draw(&CanvasLine::new(x1, y1, x2, y2, col));
+                        }
+                    }
+
+                    if gws.is_empty() {
+                        ctx.draw(&Circle {
+                            x: cx,
+                            y: cy,
+                            radius: 3.5,
+                            color: AMBER,
+                        });
+                        ctx.print(
+                            cx - 4.0,
+                            cy,
+                            Span::styled("[GW HUB]", Style::default().fg(AMBER)),
+                        );
+                    }
+
+                    for (id, (nx, ny, node)) in &coords {
+                        let is_sel = sel_owned.as_deref() == Some(*id);
+                        let visible_by_filter = node_matches_filter(node.role);
+                        let col = if is_sel {
+                            AMBER
+                        } else if visible_by_filter {
+                            role_color(node.role)
+                        } else {
+                            dim_node
+                        };
+                        ctx.draw(&Circle {
+                            x: *nx,
+                            y: *ny,
+                            radius: if is_sel { 3.2 } else { 2.4 },
+                            color: col,
+                        });
+                        let prefix = if is_sel { "▸" } else { "" };
+                        let tag = format!("{prefix}{} {}", node.role.badge(), node.id);
+                        let label_x = (*nx - 8.0).clamp(1.0, 78.0);
+                        let label_y = (*ny + 3.2).clamp(2.0, 96.0);
+                        ctx.print(
+                            label_x,
+                            label_y,
+                            Span::styled(
+                                truncate_str(&tag, radial_chars),
+                                Style::default().fg(col).add_modifier(Modifier::BOLD),
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+
+    frame.render_widget(canvas, area);
+}
+
+fn render_network_map_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let topo = &state.snapshot.topology;
+    let compact_strip = area.height < 20;
+    let [strip_area, main_area] = Layout::vertical([
+        Constraint::Length(if compact_strip { 1 } else { 3 }),
+        Constraint::Min(8),
+    ])
+    .areas(area);
+
+    let summary_line = Line::from(vec![
+        Span::styled(
+            " FULL SCOPE ",
+            Style::default()
+                .bg(CYAN)
+                .fg(BG_MANTLE)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ Sources: ", Style::default().fg(TEXT_DIM)),
+        Span::styled(
+            topo.source_count.to_string(),
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ Destinations: ", Style::default().fg(TEXT_DIM)),
+        Span::styled(
+            topo.destination_count.to_string(),
+            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ Both: ", Style::default().fg(TEXT_DIM)),
+        Span::styled(
+            topo.bidirectional_count.to_string(),
+            Style::default().fg(MAUVE).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ Active Links: ", Style::default().fg(TEXT_DIM)),
+        Span::styled(
+            topo.edge_count.to_string(),
+            Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ Filter [f]: ", Style::default().fg(TEXT_DIM)),
+        Span::styled(
+            state.netmap_filter.label(),
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ Layout [l]: ", Style::default().fg(TEXT_DIM)),
+        Span::styled(
+            state.netmap_layout.label(),
+            Style::default().fg(PEACH).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+
+    let mut strip_para =
+        Paragraph::new(summary_line).style(Style::default().bg(BG_MANTLE).fg(TEXT_PRIMARY));
+    if !compact_strip {
+        strip_para = strip_para.block(panel_block("Full-Scope Network Topology", false));
+    }
+    frame.render_widget(strip_para, strip_area);
+
+    let [left_area, right_area] =
+        Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
+            .areas(main_area);
+    state.hitboxes.netmap_left_pane = left_area;
+    state.hitboxes.netmap_right_pane = right_area;
+
+    let selected_node = state.selected_netmap_node_item().cloned();
+    let selected_id = selected_node.as_ref().map(|n| n.id.as_str());
+    let filtered_nodes = state.filtered_netmap_nodes();
+    let node_pos_hint = if filtered_nodes.is_empty() {
+        "0/0".to_string()
+    } else {
+        format!(
+            "{}/{}",
+            state
+                .selected_netmap_node
+                .min(filtered_nodes.len().saturating_sub(1))
+                .saturating_add(1),
+            filtered_nodes.len()
+        )
+    };
+    let left_title = format!(
+        "Network Graph ({}) [Node {node_pos_hint} | j/k:Select l:Layout f:Filter]",
+        state.netmap_layout.label()
+    );
+    render_topology_canvas(
+        frame,
+        left_area,
+        TopologyCanvasOpts {
+            topo,
+            layout: state.netmap_layout,
+            filter: state.netmap_filter,
+            selected_node_id: selected_id,
+            active_border: state.netmap_focus == NetworkPaneFocus::Nodes,
+            title: left_title,
+        },
+    );
+
+    let [node_card_area, inter_area] =
+        Layout::vertical([Constraint::Length(8), Constraint::Min(5)]).areas(right_area);
+
+    if let Some(node) = &selected_node {
+        let mac_vendor = match (&node.mac, &node.vendor) {
+            (Some(m), Some(v)) => format!("{m} ({v})"),
+            (Some(m), None) => m.clone(),
+            (None, Some(v)) => v.clone(),
+            (None, None) => "-".to_string(),
+        };
+        let meta = node
+            .process
+            .as_ref()
+            .map(|p| format!("PID {} ({})", p.pid, p.comm))
+            .or_else(|| node.primary_sni.clone())
+            .or_else(|| node.asn_info.clone())
+            .unwrap_or_else(|| "-".to_string());
+        let card_lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!("{} ", node.role.badge()),
+                    Style::default()
+                        .fg(role_color(node.role))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    node.id.as_str(),
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Category: ", Style::default().fg(TEXT_DIM)),
+                Span::styled(node.category.label(), Style::default().fg(MAUVE)),
+            ]),
+            Line::from(vec![
+                Span::styled("MAC/Vendor: ", Style::default().fg(TEXT_DIM)),
+                Span::styled(mac_vendor, Style::default().fg(TEXT_SUBTLE)),
+            ]),
+            Line::from(vec![
+                Span::styled("TX: ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format_bytes(node.tx_bytes), Style::default().fg(CYAN)),
+                Span::styled("  RX: ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format_bytes(node.rx_bytes), Style::default().fg(EMERALD)),
+                Span::styled(
+                    format!("  Flows:{} Alerts:{}", node.flow_count, node.alert_count),
+                    Style::default().fg(TEXT_SUBTLE),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Peers: ", Style::default().fg(TEXT_DIM)),
+                Span::styled(
+                    format!(
+                        "Out {} dsts | In {} srcs",
+                        node.outgoing_dst_count, node.incoming_src_count
+                    ),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Identity: ", Style::default().fg(TEXT_DIM)),
+                Span::styled(meta, Style::default().fg(AMBER)),
+            ]),
+        ];
+        frame.render_widget(
+            Paragraph::new(card_lines)
+                .block(panel_block("Selected Endpoint", false))
+                .wrap(Wrap { trim: true }),
+            node_card_area,
+        );
+
+        let interactions = state.netmap_interactions_for_node(node);
+        let inter_header = match node.role {
+            TrafficRole::Source | TrafficRole::Both => {
+                format!("Interacting with {} Destinations:", interactions.len())
+            }
+            TrafficRole::Destination => {
+                format!("Contacted by {} Sources:", interactions.len())
+            }
+            TrafficRole::Gateway => {
+                format!("Transit / Connected Peers ({}):", interactions.len())
+            }
+        };
+
+        let items: Vec<ListItem<'_>> = if interactions.is_empty() {
+            vec![ListItem::new(Line::from(Span::styled(
+                "No directed edges recorded for this endpoint",
+                Style::default().fg(TEXT_DIM),
+            )))]
+        } else {
+            interactions
+                .iter()
+                .map(|(edge, is_outgoing)| {
+                    let (arrow, peer) = if *is_outgoing {
+                        ("->", edge.dst_id.as_str())
+                    } else {
+                        ("<-", edge.src_id.as_str())
+                    };
+                    let port_part = edge
+                        .top_ports
+                        .first()
+                        .map(|p| format!(":{p}"))
+                        .unwrap_or_default();
+                    let proto_part = if edge.protocols.is_empty() {
+                        "IP".to_string()
+                    } else {
+                        edge.protocols.join("/")
+                    };
+                    let sni_part = edge
+                        .top_sni
+                        .as_deref()
+                        .map(|s| format!(" / {s}"))
+                        .unwrap_or_default();
+                    let edge_col = edge_highlight_color(edge);
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("{arrow} {peer}{port_part} "),
+                            Style::default().fg(edge_col).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("[{proto_part}{sni_part}] "),
+                            Style::default().fg(MAUVE),
+                        ),
+                        Span::styled(
+                            format!("{} pkts / {}", edge.packets, format_bytes(edge.bytes)),
+                            Style::default().fg(TEXT_SUBTLE),
+                        ),
+                    ]))
+                })
+                .collect()
+        };
+
+        let inter_block = panel_block(
+            inter_header,
+            state.netmap_focus == NetworkPaneFocus::Interactions,
+        );
+        let inter_inner = inter_block.inner(inter_area);
+        let list = List::new(items)
+            .block(inter_block)
+            .highlight_style(
+                Style::default()
+                    .bg(BG_SURFACE0)
+                    .fg(TEXT_PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▸ ");
+        let mut lstate = ListState::default();
+        if !interactions.is_empty() {
+            lstate.select(Some(
+                state
+                    .selected_netmap_interaction
+                    .min(interactions.len().saturating_sub(1)),
+            ));
+        }
+        frame.render_stateful_widget(list, inter_area, &mut lstate);
+        state.hitboxes.netmap_interaction_body = inter_inner;
+        state.hitboxes.netmap_interaction_offset = lstate.offset();
+    } else {
+        frame.render_widget(
+            Paragraph::new("No node selected").block(panel_block("Selected Endpoint", false)),
+            node_card_area,
+        );
+        let inter_block = panel_block(
+            "Interactions (0)",
+            state.netmap_focus == NetworkPaneFocus::Interactions,
+        );
+        state.hitboxes.netmap_interaction_body = inter_block.inner(inter_area);
+        state.hitboxes.netmap_interaction_offset = 0;
+        frame.render_widget(
+            Paragraph::new("Waiting for traffic...").block(inter_block),
+            inter_area,
+        );
+    }
+}
+
+// ============================================================================
 // MULTI-MODE PACKET & FLOW INSPECTOR (Tabs [1] - [5])
 // ============================================================================
 
@@ -1827,6 +2645,205 @@ fn render_inspector_tree(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     render_hex_dump_span(frame, hex_area, Some(pkt), active_span);
 }
 
+fn render_per_flow_canvas(
+    frame: &mut Frame<'_>,
+    canvas_area: Rect,
+    state: &AppState,
+    title: String,
+) {
+    let flow_opt = state.inspected_flow();
+    let trace_opt = state.inspected_flow_trace();
+    let pkt_opt = state.selected_packet_row();
+
+    let inner_w = usize::from(canvas_area.width.saturating_sub(2));
+    let box_chars = (inner_w.saturating_mul(20) / 100).saturating_sub(2).max(10);
+    let dst_chars = (inner_w.saturating_mul(21) / 100).saturating_sub(2).max(10);
+
+    let (proc_l1, proc_l2, nic_l1, nic_l2, gw_l1, gw_l2, dst_l1, dst_l2, edge_col, bytes_lbl) =
+        if let Some(flow) = flow_opt {
+            let (p1, p2) = match &flow.process {
+                Some(p) => (format!("[SRC] PID {}", p.pid), p.comm.clone()),
+                None => ("[SRC] Process".to_string(), "unknown/offline".to_string()),
+            };
+            let n1 = format!("[NIC] {}", flow.interface.as_deref().unwrap_or("nic"));
+            let n2 = format!("{}:{}", flow.client_ip, flow.client_port);
+            let g1 = "[GW] Gateway".to_string();
+            let g2 = trace_opt
+                .and_then(|t| t.observed_gateway_mac.clone())
+                .or_else(read_default_gateway_linux)
+                .unwrap_or_else(|| "direct/local".to_string());
+            let d1 = format!("[DST] {}:{}", flow.server_ip, flow.server_port);
+            let d2 = match (flow.sni.as_deref(), flow.service_name.as_deref()) {
+                (Some(sni), Some(svc)) => format!("{sni} ({svc})"),
+                (Some(sni), None) => sni.to_string(),
+                (None, Some(svc)) => flow
+                    .asn_info
+                    .as_deref()
+                    .map(|a| format!("{svc} | {a}"))
+                    .unwrap_or_else(|| svc.to_string()),
+                (None, None) => flow.asn_info.clone().unwrap_or_else(|| flow.proto.clone()),
+            };
+            let col = flow.pqc_status.map(pqc_color).unwrap_or_else(|| {
+                if flow.retransmissions > 0 {
+                    AMBER
+                } else {
+                    EMERALD
+                }
+            });
+            let rtt_part = flow
+                .srtt_ns
+                .or(flow.rtt_ns)
+                .map(|r| format!(" | RTT {}", format_rtt(Some(r))))
+                .unwrap_or_default();
+            let b_lbl = format!(
+                "{} | {} / {} pkts{rtt_part}",
+                flow.proto,
+                format_bytes(flow.bytes),
+                flow.packets
+            );
+            (p1, p2, n1, n2, g1, g2, d1, d2, col, b_lbl)
+        } else if let Some(pkt) = pkt_opt {
+            (
+                "[SRC] Process".to_string(),
+                "untracked".to_string(),
+                "[NIC] Source".to_string(),
+                pkt.src.clone(),
+                "[GW] Hop".to_string(),
+                pkt.interface.clone().unwrap_or_else(|| "L2/L3".to_string()),
+                format!("[DST] {}", pkt.dst),
+                pkt.proto.clone(),
+                pkt.pqc_status.map(pqc_color).unwrap_or(CYAN),
+                format!("{} B ({})", pkt.len, pkt.proto),
+            )
+        } else {
+            (
+                "[SRC] Process".to_string(),
+                "-".to_string(),
+                "[NIC] Local".to_string(),
+                "-".to_string(),
+                "[GW] Gateway".to_string(),
+                "-".to_string(),
+                "[DST] Remote".to_string(),
+                "-".to_string(),
+                TEXT_DIM,
+                "0 B".to_string(),
+            )
+        };
+
+    let canvas = Canvas::default()
+        .block(panel_block(title, true))
+        .x_bounds([0.0, 100.0])
+        .y_bounds([0.0, 40.0])
+        .marker(Marker::Braille)
+        .paint(move |ctx| {
+            // Taller boxes (height 16.0 inside y_bounds [0.0, 40.0]) with 2 clean lines per node
+            ctx.draw(&Rectangle {
+                x: 2.0,
+                y: 12.0,
+                width: 21.0,
+                height: 16.0,
+                color: EMERALD,
+            });
+            ctx.draw(&Rectangle {
+                x: 27.0,
+                y: 12.0,
+                width: 21.0,
+                height: 16.0,
+                color: BLUE,
+            });
+            ctx.draw(&Rectangle {
+                x: 52.0,
+                y: 12.0,
+                width: 21.0,
+                height: 16.0,
+                color: CYAN,
+            });
+            ctx.draw(&Rectangle {
+                x: 76.0,
+                y: 12.0,
+                width: 22.0,
+                height: 16.0,
+                color: edge_col,
+            });
+
+            ctx.draw(&CanvasLine::new(23.0, 20.0, 27.0, 20.0, BLUE));
+            ctx.draw(&CanvasLine::new(48.0, 20.0, 52.0, 20.0, edge_col));
+            ctx.draw(&CanvasLine::new(73.0, 20.0, 76.0, 20.0, edge_col));
+
+            ctx.print(
+                3.0,
+                22.0,
+                Span::styled(
+                    truncate_str(&proc_l1, box_chars),
+                    Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
+                ),
+            );
+            ctx.print(
+                3.0,
+                16.0,
+                Span::styled(
+                    truncate_str(&proc_l2, box_chars),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            );
+
+            ctx.print(
+                28.0,
+                22.0,
+                Span::styled(
+                    truncate_str(&nic_l1, box_chars),
+                    Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+                ),
+            );
+            ctx.print(
+                28.0,
+                16.0,
+                Span::styled(
+                    truncate_str(&nic_l2, box_chars),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            );
+
+            ctx.print(
+                53.0,
+                22.0,
+                Span::styled(
+                    truncate_str(&gw_l1, box_chars),
+                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                ),
+            );
+            ctx.print(
+                53.0,
+                16.0,
+                Span::styled(truncate_str(&gw_l2, box_chars), Style::default().fg(CYAN)),
+            );
+
+            ctx.print(
+                77.0,
+                22.0,
+                Span::styled(
+                    truncate_str(&dst_l1, dst_chars),
+                    Style::default().fg(edge_col).add_modifier(Modifier::BOLD),
+                ),
+            );
+            ctx.print(
+                77.0,
+                16.0,
+                Span::styled(
+                    truncate_str(&dst_l2, dst_chars),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            );
+
+            ctx.print(
+                30.0,
+                6.0,
+                Span::styled(bytes_lbl.clone(), Style::default().fg(AMBER)),
+            );
+        });
+    frame.render_widget(canvas, canvas_area);
+}
+
 fn render_inspector_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let [canvas_area, bottom_area] =
         Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area);
@@ -1834,143 +2851,33 @@ fn render_inspector_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
             .areas(bottom_area);
 
-    let flow_opt = state.inspected_flow();
-    let trace_opt = state.inspected_flow_trace();
-    let pkt_opt = state.selected_packet_row();
-
-    let (proc_lbl, nic_lbl, gw_lbl, remote_lbl, edge_col, bytes_lbl) = if let Some(flow) = flow_opt
-    {
-        let p_lbl = flow
-            .process
-            .as_ref()
-            .map(|p| format!("PID {} ({})", p.pid, p.comm))
-            .unwrap_or_else(|| "Process: -".to_string());
-        let nic = format!(
-            "{} ({}:{})",
-            flow.interface.as_deref().unwrap_or("nic"),
-            flow.client_ip,
-            flow.client_port
-        );
-        let gw = trace_opt
-            .and_then(|t| t.observed_gateway_mac.as_deref())
-            .map(|m| format!("GW {m}"))
-            .or_else(read_default_gateway_linux)
-            .unwrap_or_else(|| "Gateway".to_string());
-        let rem = format!(
-            "{}:{} {}",
-            flow.server_ip,
-            flow.server_port,
-            flow.sni
-                .as_deref()
-                .or(flow.asn_info.as_deref())
-                .unwrap_or("")
-        );
-        let col = flow.pqc_status.map(pqc_color).unwrap_or_else(|| {
-            if flow.retransmissions > 0 {
-                AMBER
-            } else {
-                EMERALD
-            }
-        });
-        let b_lbl = format!("{} / {} pkts", format_bytes(flow.bytes), flow.packets);
-        (p_lbl, nic, gw, rem, col, b_lbl)
-    } else if let Some(pkt) = pkt_opt {
-        (
-            "Process: -".to_string(),
-            pkt.src.clone(),
-            "L2/L3 Hop".to_string(),
-            pkt.dst.clone(),
-            pkt.pqc_status.map(pqc_color).unwrap_or(CYAN),
-            format!("{} B", pkt.len),
-        )
-    } else {
-        (
-            "Process: -".to_string(),
-            "NIC".to_string(),
-            "Gateway".to_string(),
-            "Remote".to_string(),
-            TEXT_DIM,
-            "0 B".to_string(),
-        )
-    };
-
-    let canvas = Canvas::default()
-        .block(panel_block("Graphical Structure (Braille Topology)", true))
-        .x_bounds([0.0, 100.0])
-        .y_bounds([0.0, 40.0])
-        .marker(Marker::Braille)
-        .paint(move |ctx| {
-            // Node boxes across X=[4..96]
-            ctx.draw(&Rectangle {
-                x: 4.0,
-                y: 14.0,
-                width: 18.0,
-                height: 12.0,
-                color: EMERALD,
-            });
-            ctx.draw(&Rectangle {
-                x: 28.0,
-                y: 14.0,
-                width: 18.0,
-                height: 12.0,
-                color: BLUE,
-            });
-            ctx.draw(&Rectangle {
-                x: 52.0,
-                y: 14.0,
-                width: 18.0,
-                height: 12.0,
-                color: CYAN,
-            });
-            ctx.draw(&Rectangle {
-                x: 76.0,
-                y: 14.0,
-                width: 20.0,
-                height: 12.0,
-                color: edge_col,
-            });
-
-            // Directed links scaled visually
-            ctx.draw(&CanvasLine::new(22.0, 20.0, 28.0, 20.0, BLUE));
-            ctx.draw(&CanvasLine::new(46.0, 20.0, 52.0, 20.0, edge_col));
-            ctx.draw(&CanvasLine::new(70.0, 20.0, 76.0, 20.0, edge_col));
-
-            ctx.print(
-                5.0,
-                22.0,
-                Span::styled(
-                    truncate_str(&proc_lbl, 16),
-                    Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
-                ),
+    match state.inspector_scope {
+        InspectorScope::PerFlow => {
+            render_per_flow_canvas(
+                frame,
+                canvas_area,
+                state,
+                "Graphical Structure [Scope: Per-Flow | m:Toggle Full-Scope]".to_string(),
             );
-            ctx.print(
-                29.0,
-                22.0,
-                Span::styled(
-                    truncate_str(&nic_lbl, 16),
-                    Style::default().fg(TEXT_PRIMARY),
-                ),
+        }
+        InspectorScope::FullScope => {
+            render_topology_canvas(
+                frame,
+                canvas_area,
+                TopologyCanvasOpts {
+                    topo: &state.snapshot.topology,
+                    layout: state.netmap_layout,
+                    filter: state.netmap_filter,
+                    selected_node_id: state.selected_netmap_node_item().map(|n| n.id.as_str()),
+                    active_border: true,
+                    title: format!(
+                        "Graphical Structure [Scope: Full-Scope ({}) | m:Toggle Per-Flow]",
+                        state.netmap_layout.label()
+                    ),
+                },
             );
-            ctx.print(
-                53.0,
-                22.0,
-                Span::styled(truncate_str(&gw_lbl, 16), Style::default().fg(CYAN)),
-            );
-            ctx.print(
-                77.0,
-                22.0,
-                Span::styled(
-                    truncate_str(&remote_lbl, 18),
-                    Style::default().fg(edge_col).add_modifier(Modifier::BOLD),
-                ),
-            );
-            ctx.print(
-                38.0,
-                10.0,
-                Span::styled(bytes_lbl.clone(), Style::default().fg(AMBER)),
-            );
-        });
-    frame.render_widget(canvas, canvas_area);
+        }
+    }
 
     let spark_data: Vec<u64> = if state.snapshot.pps_history.is_empty() {
         vec![0]
@@ -2012,26 +2919,130 @@ fn render_inspector_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn render_inspector_dot(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let dot = state.inspected_dot();
-    let lines: Vec<Line<'_>> = dot
-        .lines()
-        .enumerate()
-        .map(|(i, l)| {
-            Line::from(vec![
-                Span::styled(format!("{:>3} │ ", i + 1), Style::default().fg(TEXT_DIM)),
-                Span::styled(l.to_string(), Style::default().fg(TEXT_PRIMARY)),
-            ])
-        })
-        .collect();
-    let scroll = u16::try_from(state.dot_scroll.min(lines.len().saturating_sub(1))).unwrap_or(0);
-    let para = Paragraph::new(lines)
-        .block(panel_block(
-            "DOT Graph Structure ([y] Copy OSC52, [s] Save .dot, [g] Render SVG)",
-            true,
-        ))
-        .scroll((scroll, 0))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(para, area);
+    if state.inspector_dot_visual {
+        let compact_hdr = area.height < 16;
+        let [legend_area, graph_area] = Layout::vertical([
+            Constraint::Length(if compact_hdr { 1 } else { 3 }),
+            Constraint::Min(6),
+        ])
+        .areas(area);
+
+        let (node_cnt, edge_cnt) = match state.inspector_scope {
+            InspectorScope::FullScope => (
+                state.snapshot.topology.nodes.len(),
+                state.snapshot.topology.edges.len(),
+            ),
+            InspectorScope::PerFlow => {
+                let has_alert = state.inspected_alert().is_some();
+                if state.inspected_flow().is_some() || state.selected_packet_row().is_some() {
+                    if has_alert {
+                        (5, 4)
+                    } else {
+                        (4, 3)
+                    }
+                } else {
+                    (0, 0)
+                }
+            }
+        };
+
+        let legend_line = Line::from(vec![
+            Span::styled(
+                " Visual Graph ",
+                Style::default()
+                    .bg(CYAN)
+                    .fg(BG_MANTLE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" │ Scope: {} ", state.inspector_scope.label()),
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("│ Nodes: {node_cnt} │ Edges: {edge_cnt} "),
+                Style::default().fg(TEXT_PRIMARY),
+            ),
+            Span::styled("│ Legend: ", Style::default().fg(TEXT_DIM)),
+            Span::styled(
+                "SRC",
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" -> ", Style::default().fg(TEXT_DIM)),
+            Span::styled(
+                "GW/BOTH",
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" -> ", Style::default().fg(TEXT_DIM)),
+            Span::styled(
+                "DST",
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " │ [v]:DOT Source [m]:Scope",
+                Style::default().fg(TEXT_SUBTLE),
+            ),
+        ]);
+
+        let mut legend_para =
+            Paragraph::new(legend_line).style(Style::default().bg(BG_MANTLE).fg(TEXT_PRIMARY));
+        if !compact_hdr {
+            legend_para = legend_para.block(panel_block(
+                "DOT Visual Graph Preview ([v] Toggle DOT Source, [m] Toggle Scope)",
+                false,
+            ));
+        }
+        frame.render_widget(legend_para, legend_area);
+
+        match state.inspector_scope {
+            InspectorScope::FullScope => {
+                render_topology_canvas(
+                    frame,
+                    graph_area,
+                    TopologyCanvasOpts {
+                        topo: &state.snapshot.topology,
+                        layout: state.netmap_layout,
+                        filter: state.netmap_filter,
+                        selected_node_id: state.selected_netmap_node_item().map(|n| n.id.as_str()),
+                        active_border: true,
+                        title: "Full-Scope Network DOT Preview (y:Copy s:Save g:SVG)".to_string(),
+                    },
+                );
+            }
+            InspectorScope::PerFlow => {
+                render_per_flow_canvas(
+                    frame,
+                    graph_area,
+                    state,
+                    "Per-Flow DOT Visual Diagram (y:Copy s:Save g:SVG)".to_string(),
+                );
+            }
+        }
+    } else {
+        let dot = state.active_inspector_dot();
+        let lines: Vec<Line<'_>> = dot
+            .lines()
+            .enumerate()
+            .map(|(i, l)| {
+                Line::from(vec![
+                    Span::styled(format!("{:>3} │ ", i + 1), Style::default().fg(TEXT_DIM)),
+                    Span::styled(l.to_string(), Style::default().fg(TEXT_PRIMARY)),
+                ])
+            })
+            .collect();
+        let scroll =
+            u16::try_from(state.dot_scroll.min(lines.len().saturating_sub(1))).unwrap_or(0);
+        let para = Paragraph::new(lines)
+            .block(panel_block(
+                format!(
+                    "DOT Source [Scope: {}] ([v] Visual Graph, [m] Scope, [y] Copy, [s] Save, [g] SVG)",
+                    state.inspector_scope.label()
+                ),
+                true,
+            ))
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(para, area);
+    }
 }
 
 fn render_inspector_travel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -2348,11 +3359,14 @@ fn render_inspector_footer(
                 ));
             }
             InspectorTab::Graph => {
-                spans.push(Span::styled("x:Export  ", Style::default().fg(TEXT_SUBTLE)));
+                spans.push(Span::styled(
+                    "m:Scope  x:Export  ",
+                    Style::default().fg(TEXT_SUBTLE),
+                ));
             }
             InspectorTab::Dot => {
                 spans.push(Span::styled(
-                    "y:CopyDOT  s:SaveDOT  g:SVG  ",
+                    "m:Scope  v:Visual/DOT  y:CopyDOT  s:SaveDOT  g:SVG  ",
                     Style::default().fg(TEXT_SUBTLE),
                 ));
             }
@@ -2412,6 +3426,10 @@ mod tests {
     use crate::decode::pqc::PqcAuditStatus;
     use crate::decode::ByteSpan;
     use crate::detect::beacon::{BeaconEvaluation, BeaconTuple};
+    use crate::incident::topology::{
+        DeviceCategory, NetworkTopologySnapshot, SourceMapping, SourceTargetEntry, TopologyEdge,
+        TopologyNode, TrafficRole,
+    };
     use crate::incident::{
         FlowTraceKey, StreamDirection, StreamTranscript, SwimlaneEvent, TrackedFlow, UiFlowTrace,
     };
@@ -2662,6 +3680,196 @@ mod tests {
                 estimated_hops: Some(4),
                 interface: Some("eth0".to_string()),
             }],
+            topology: NetworkTopologySnapshot {
+                source_count: 2,
+                destination_count: 2,
+                bidirectional_count: 0,
+                gateway_count: 1,
+                edge_count: 3,
+                nodes: vec![
+                    TopologyNode {
+                        id: "10.0.2.1".to_string(),
+                        ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1))),
+                        mac: Some("66:77:88:99:aa:bb".to_string()),
+                        vendor: Some("Cisco".to_string()),
+                        role: TrafficRole::Gateway,
+                        category: DeviceCategory::Gateway,
+                        label: "Cisco 10.0.2.1".to_string(),
+                        process: None,
+                        primary_sni: None,
+                        asn_info: None,
+                        country: None,
+                        outgoing_dst_count: 0,
+                        incoming_src_count: 0,
+                        tx_bytes: 500,
+                        rx_bytes: 500,
+                        flow_count: 0,
+                        alert_count: 0,
+                        last_seen_ns: 5_000_000_000,
+                    },
+                    TopologyNode {
+                        id: "10.0.2.15".to_string(),
+                        ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 15))),
+                        mac: Some("a4:83:e7:00:00:01".to_string()),
+                        vendor: Some("Apple".to_string()),
+                        role: TrafficRole::Source,
+                        category: DeviceCategory::LocalHost,
+                        label: "python3 (4182)".to_string(),
+                        process: Some(ProcessInfo {
+                            pid: 4182,
+                            uid: 1000,
+                            comm: "python3".to_string(),
+                            exe_path: Some("/usr/bin/python3".to_string()),
+                            cmdline: None,
+                        }),
+                        primary_sni: Some("pqc.example.com".to_string()),
+                        asn_info: None,
+                        country: None,
+                        outgoing_dst_count: 2,
+                        incoming_src_count: 0,
+                        tx_bytes: 4000,
+                        rx_bytes: 4400,
+                        flow_count: 2,
+                        alert_count: 1,
+                        last_seen_ns: 5_000_000_000,
+                    },
+                    TopologyNode {
+                        id: "10.0.2.25".to_string(),
+                        ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 25))),
+                        mac: Some("24:0a:c4:00:00:02".to_string()),
+                        vendor: Some("Espressif".to_string()),
+                        role: TrafficRole::Source,
+                        category: DeviceCategory::IoT,
+                        label: "Espressif 10.0.2.25".to_string(),
+                        process: None,
+                        primary_sni: None,
+                        asn_info: None,
+                        country: None,
+                        outgoing_dst_count: 1,
+                        incoming_src_count: 0,
+                        tx_bytes: 900,
+                        rx_bytes: 300,
+                        flow_count: 1,
+                        alert_count: 0,
+                        last_seen_ns: 5_000_000_000,
+                    },
+                    TopologyNode {
+                        id: "93.184.216.34".to_string(),
+                        ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+                        mac: None,
+                        vendor: None,
+                        role: TrafficRole::Destination,
+                        category: DeviceCategory::ServerCloud,
+                        label: "pqc.example.com".to_string(),
+                        process: None,
+                        primary_sni: Some("pqc.example.com".to_string()),
+                        asn_info: Some("AS15133 Edgecast".to_string()),
+                        country: Some("US".to_string()),
+                        outgoing_dst_count: 0,
+                        incoming_src_count: 2,
+                        tx_bytes: 4400,
+                        rx_bytes: 4000,
+                        flow_count: 2,
+                        alert_count: 1,
+                        last_seen_ns: 5_000_000_000,
+                    },
+                    TopologyNode {
+                        id: "1.1.1.1".to_string(),
+                        ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+                        mac: None,
+                        vendor: None,
+                        role: TrafficRole::Destination,
+                        category: DeviceCategory::ServerCloud,
+                        label: "1.1.1.1".to_string(),
+                        process: None,
+                        primary_sni: None,
+                        asn_info: Some("AS13335 Cloudflare".to_string()),
+                        country: Some("US".to_string()),
+                        outgoing_dst_count: 0,
+                        incoming_src_count: 1,
+                        tx_bytes: 300,
+                        rx_bytes: 900,
+                        flow_count: 1,
+                        alert_count: 0,
+                        last_seen_ns: 5_000_000_000,
+                    },
+                ],
+                edges: vec![
+                    TopologyEdge {
+                        src_id: "10.0.2.15".to_string(),
+                        dst_id: "93.184.216.34".to_string(),
+                        packets: 24,
+                        bytes: 8400,
+                        protocols: vec!["TCP".to_string()],
+                        top_ports: vec![443],
+                        top_sni: Some("pqc.example.com".to_string()),
+                        pqc_status: Some(PqcAuditStatus::PqcProtected),
+                        max_severity: Some(Severity::Critical),
+                        last_seen_ns: 5_000_000_000,
+                        active_recent: true,
+                    },
+                    TopologyEdge {
+                        src_id: "10.0.2.15".to_string(),
+                        dst_id: "1.1.1.1".to_string(),
+                        packets: 4,
+                        bytes: 1200,
+                        protocols: vec!["DNS".to_string()],
+                        top_ports: vec![53],
+                        top_sni: None,
+                        pqc_status: None,
+                        max_severity: None,
+                        last_seen_ns: 5_000_000_000,
+                        active_recent: true,
+                    },
+                    TopologyEdge {
+                        src_id: "10.0.2.25".to_string(),
+                        dst_id: "93.184.216.34".to_string(),
+                        packets: 6,
+                        bytes: 1200,
+                        protocols: vec!["TCP".to_string()],
+                        top_ports: vec![443],
+                        top_sni: None,
+                        pqc_status: None,
+                        max_severity: None,
+                        last_seen_ns: 5_000_000_000,
+                        active_recent: true,
+                    },
+                ],
+                source_mappings: vec![SourceMapping {
+                    source_id: "10.0.2.15".to_string(),
+                    source_label: "python3 (4182)".to_string(),
+                    source_role: TrafficRole::Source,
+                    source_category: DeviceCategory::LocalHost,
+                    total_tx_bytes: 4000,
+                    total_rx_bytes: 4400,
+                    destinations: vec![
+                        SourceTargetEntry {
+                            dst_id: "93.184.216.34".to_string(),
+                            dst_label: "pqc.example.com".to_string(),
+                            dst_category: DeviceCategory::ServerCloud,
+                            packets: 24,
+                            bytes: 8400,
+                            protocols: vec!["TCP".to_string()],
+                            top_ports: vec![443],
+                            top_sni: Some("pqc.example.com".to_string()),
+                            max_severity: Some(Severity::Critical),
+                            active_recent: true,
+                        },
+                        SourceTargetEntry {
+                            dst_id: "1.1.1.1".to_string(),
+                            dst_label: "1.1.1.1".to_string(),
+                            dst_category: DeviceCategory::ServerCloud,
+                            packets: 4,
+                            bytes: 1200,
+                            protocols: vec!["DNS".to_string()],
+                            top_ports: vec![53],
+                            top_sni: None,
+                            max_severity: None,
+                            active_recent: true,
+                        },
+                    ],
+                }],
+            },
             web_url: Some("127.0.0.1:7878".to_string()),
         }
     }
@@ -2743,6 +3951,14 @@ mod tests {
         assert!(t5.contains("evil-c2.test"));
         assert!(t5.contains("0.89"));
 
+        state.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut state)).expect("tab 6");
+        let t6 = buffer_text(&terminal);
+        assert!(t6.contains("FULL SCOPE"));
+        assert!(t6.contains("Sources: 2"));
+        assert!(t6.contains("Destinations: 2"));
+        assert!(t6.contains("Src->Dst Split"));
+
         // Enter Inspector and verify all 5 Inspector tabs text
         state.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -2751,11 +3967,33 @@ mod tests {
 
         state.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut state)).expect("insp 2");
-        assert!(buffer_text(&terminal).contains("Graphical Structure"));
+        let i2 = buffer_text(&terminal);
+        assert!(i2.contains("Graphical Structure"));
+        assert!(
+            i2.contains("10.0.2.15:51001") && i2.contains("pqc.example.com"),
+            "wide terminal Inspector [2] must render full node labels without 16-char truncation, got: {i2}"
+        );
 
         state.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
-        terminal.draw(|f| render(f, &mut state)).expect("insp 3");
+        terminal
+            .draw(|f| render(f, &mut state))
+            .expect("insp 3 visual default");
+        let i3_vis = buffer_text(&terminal);
+        assert!(i3_vis.contains("Visual Graph"));
+        assert!(i3_vis.contains("Per-Flow"));
+        state.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        terminal
+            .draw(|f| render(f, &mut state))
+            .expect("insp 3 dot source");
         assert!(buffer_text(&terminal).contains("digraph pktwatch_flow"));
+        state.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        terminal
+            .draw(|f| render(f, &mut state))
+            .expect("insp 3 full-scope dot");
+        assert!(buffer_text(&terminal).contains("digraph pktwatch_network"));
+        // Restore defaults
+        state.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
 
         state.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut state)).expect("insp 4");
@@ -2781,20 +4019,24 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(140, 40)).expect("term");
         terminal.draw(|f| render(f, &mut state)).expect("init draw");
 
-        // Tab cycling & Pause toggle
+        // Tab cycling & wrap-around across all 6 tabs + Pause toggle
         state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(state.active_tab, Tab::Alerts);
         state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(state.active_tab, Tab::Packets);
+        state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(state.active_tab, Tab::NetworkMap);
+        state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(state.active_tab, Tab::Packets);
         state.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert!(state.paused);
         state.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert!(!state.paused);
 
-        // Input-focus isolation in Dashboard filter bar: typing q,1,2,3,4,5,p,s,x must NOT quit or switch tabs!
+        // Input-focus isolation in Dashboard filter bar: typing q,1..6,p,s,x must NOT quit or switch tabs!
         state.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         assert!(state.filter_editing);
-        for ch in "q12345psx".chars() {
+        for ch in "q123456psx".chars() {
             state.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         assert!(!state.should_quit, "typing 'q' inside filter MUST NOT quit");
@@ -2914,5 +4156,104 @@ mod tests {
         let mut state2 = AppState::new(sample_snapshot(), None);
         state2.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(state2.should_quit);
+    }
+
+    #[test]
+    fn tab6_network_map_interactions_filters_layouts_exports_and_enter_jump() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = AppState::new(sample_snapshot(), None).with_runtime_context(
+            dir.path().to_path_buf(),
+            false,
+            None,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(160, 45)).expect("tb");
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
+        assert_eq!(state.active_tab, Tab::NetworkMap);
+        assert_eq!(state.netmap_layout, NetworkLayoutMode::SrcDstSplit);
+        assert_eq!(state.netmap_filter, NetworkRoleFilter::All);
+        assert_eq!(state.netmap_focus, NetworkPaneFocus::Nodes);
+
+        terminal
+            .draw(|f| render(f, &mut state))
+            .expect("draw tab6 split");
+        let split_txt = buffer_text(&terminal);
+        assert!(split_txt.contains("SOURCES (2)"));
+        assert!(split_txt.contains("DESTINATIONS (2)"));
+
+        // Toggle layout `l` -> Radial Hub
+        state.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(state.netmap_layout, NetworkLayoutMode::RadialHub);
+        terminal
+            .draw(|f| render(f, &mut state))
+            .expect("draw tab6 radial");
+        assert!(buffer_text(&terminal).contains("Radial Hub"));
+
+        // Cycle role filter `f`: All -> SourcesOnly -> DestinationsOnly -> All
+        state.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(state.netmap_filter, NetworkRoleFilter::SourcesOnly);
+        assert_eq!(state.filtered_netmap_nodes().len(), 2);
+        terminal
+            .draw(|f| render(f, &mut state))
+            .expect("draw sources only");
+        assert!(buffer_text(&terminal).contains("Interacting with 2 Destinations:"));
+
+        // Switch focus Right -> Interactions, move down to 2nd interaction, then Left -> Nodes and j -> reset interaction cursor!
+        state.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(state.netmap_focus, NetworkPaneFocus::Interactions);
+        state.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(state.selected_netmap_interaction, 1);
+
+        state.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(state.netmap_focus, NetworkPaneFocus::Nodes);
+        state.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(state.selected_netmap_node, 1);
+        assert_eq!(
+            state.selected_netmap_interaction, 0,
+            "changing Left node must reset Right interaction cursor to 0"
+        );
+
+        // Save full DOT (`s`), copy (`y`), render SVG (`g`)
+        state.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(state
+            .last_copied_dot
+            .as_deref()
+            .is_some_and(|d| d.contains("digraph pktwatch_network")));
+        state.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(dir.path().join("network_full.dot").exists());
+        state.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        if std::path::Path::new("/usr/bin/dot").exists()
+            || std::path::Path::new("/usr/bin/twopi").exists()
+        {
+            assert!(dir.path().join("network_full.svg").exists());
+        }
+
+        // Cycle filter to DestinationsOnly and check Contacted by K Sources header
+        state.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(state.netmap_filter, NetworkRoleFilter::DestinationsOnly);
+        terminal
+            .draw(|f| render(f, &mut state))
+            .expect("draw dsts only");
+        assert!(buffer_text(&terminal).contains("Contacted by 2 Sources:"));
+
+        // Enter on edge with matching TrackedFlow jumps to Per-Flow Inspector; Esc returns to Tab 6
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.mode, UiMode::Inspector(InspectorTab::Tree));
+        assert_eq!(state.inspector_scope, InspectorScope::PerFlow);
+        state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(state.mode, UiMode::Dashboard);
+        assert_eq!(state.active_tab, Tab::NetworkMap);
+
+        // Enter on edge WITHOUT a TrackedFlow applies Packet filter and switches to Tab 1
+        state.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)); // All
+        state.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)); // SourcesOnly
+        state.selected_netmap_node = 1; // 10.0.2.25 -> 93.184.216.34 (no TrackedFlow in sample_snapshot)
+        state.selected_netmap_interaction = 0;
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.active_tab, Tab::Packets);
+        assert_eq!(
+            state.active_filter_expr.as_deref(),
+            Some("ip==10.0.2.25 and ip==93.184.216.34")
+        );
     }
 }

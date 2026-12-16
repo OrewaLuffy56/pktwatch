@@ -3558,3 +3558,571 @@ fn phase3_tcp_ewma_rtt_jitter_zero_window_and_corrupt_mmdb_resilience() {
     term.draw(|f| render(f, &mut app))
         .expect("render flows with jitter");
 }
+
+#[allow(clippy::too_many_arguments)]
+fn make_eth_mac_tcp(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    opts: TcpOpts,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp = build_tcp_segment(opts, payload);
+    let ip = build_ipv4_packet(src_ip, dst_ip, 6, &tcp);
+    build_ethernet_frame(src_mac, dst_mac, 0x0800, &ip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_eth_mac_udp(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp = build_udp_datagram(src_port, dst_port, payload);
+    let ip = build_ipv4_packet(src_ip, dst_ip, 17, &udp);
+    build_ethernet_frame(src_mac, dst_mac, 0x0800, &ip)
+}
+
+#[test]
+fn phase4_full_scope_network_topology_tui_tab6_inspector_and_web_dot() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use pktwatch::incident::topology::{
+        DeviceCategory, NetworkTopology, TrafficRole, MAX_TOPOLOGY_EDGES, MAX_TOPOLOGY_NODES,
+    };
+    use pktwatch::ui::web::WebServerHandle;
+    use pktwatch::ui::{
+        InspectorScope, InspectorTab, NetworkLayoutMode, NetworkPaneFocus, NetworkRoleFilter,
+        UiMode,
+    };
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    let dir = TempDir::new().expect("tempdir");
+
+    let gw_mac = [0x00, 0x00, 0x0c, 0xaa, 0xbb, 0x01]; // Cisco gateway
+    let src1_mac = [0xa4, 0x83, 0xe7, 0x00, 0x00, 0x11]; // Apple
+    let src2_mac = [0x54, 0x60, 0x09, 0x00, 0x00, 0x12]; // Google
+    let src3_mac = [0x00, 0x02, 0xb3, 0x00, 0x00, 0x13]; // Intel
+    let src4_mac = [0x24, 0x0a, 0xc4, 0x00, 0x00, 0x14]; // Espressif
+    let src5_mac = [0xb8, 0x27, 0xeb, 0x00, 0x00, 0x15]; // Raspberry Pi
+    let cast_mac = [0x3c, 0x5a, 0xb4, 0x00, 0x00, 0x50]; // LAN media receiver
+
+    let gw_ip = Ipv4Addr::new(192, 168, 29, 1);
+    let src1 = Ipv4Addr::new(192, 168, 29, 11);
+    let src2 = Ipv4Addr::new(192, 168, 29, 12);
+    let src3 = Ipv4Addr::new(192, 168, 29, 13);
+    let src4 = Ipv4Addr::new(192, 168, 29, 14);
+    let src5 = Ipv4Addr::new(192, 168, 29, 15);
+
+    let yt_ip = Ipv4Addr::new(142, 250, 190, 46);
+    let cast_ip = Ipv4Addr::new(192, 168, 29, 50);
+    let gh_ip = Ipv4Addr::new(140, 82, 114, 25);
+    let iot_ip = Ipv4Addr::new(54, 239, 28, 85);
+    let nf_ip = Ipv4Addr::new(151, 101, 1, 69);
+    let shared_dns = Ipv4Addr::new(1, 1, 1, 1);
+
+    let yt_ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("www.youtube.com".to_string()),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![GROUP_X25519_MLKEM768]),
+            TlsExtSpec::KeyShare(vec![(GROUP_X25519_MLKEM768, 32)]),
+        ],
+    });
+    let yt_sh = build_tls_server_hello_record(
+        0x0303,
+        0x0303,
+        [0x44; 32],
+        0x1301,
+        Some(0x0304),
+        Some((GROUP_X25519_MLKEM768, Some(32))),
+    );
+    let nf_ch = build_tls_client_hello_record(&ClientHelloSpec {
+        record_version: 0x0303,
+        legacy_version: 0x0303,
+        cipher_suites: vec![0x1301],
+        extensions: vec![
+            TlsExtSpec::Sni("api.netflix.com".to_string()),
+            TlsExtSpec::SupportedVersions(vec![0x0304]),
+            TlsExtSpec::SupportedGroups(vec![0x001D]),
+            TlsExtSpec::KeyShare(vec![(0x001D, 32)]),
+        ],
+    });
+
+    let mut frames: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut ts = 1_000_000_000i64;
+    let mut push_frame = |f: Vec<u8>| {
+        frames.push((ts, f));
+        ts += 50_000_000;
+    };
+
+    // Source 1 -> YouTube TLS + server reply + shared DNS
+    push_frame(make_eth_mac_tcp(
+        src1_mac,
+        gw_mac,
+        src1,
+        yt_ip,
+        TcpOpts {
+            src_port: 51011,
+            dst_port: 443,
+            seq: 1,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+        },
+        &[],
+    ));
+    push_frame(make_eth_mac_tcp(
+        gw_mac,
+        src1_mac,
+        yt_ip,
+        src1,
+        TcpOpts {
+            src_port: 443,
+            dst_port: 51011,
+            seq: 100,
+            ack: 2,
+            flags: 0x12,
+            window: 65535,
+        },
+        &[],
+    ));
+    push_frame(make_eth_mac_tcp(
+        src1_mac,
+        gw_mac,
+        src1,
+        yt_ip,
+        TcpOpts {
+            src_port: 51011,
+            dst_port: 443,
+            seq: 2,
+            ack: 101,
+            flags: 0x18,
+            window: 65535,
+        },
+        &yt_ch,
+    ));
+    push_frame(make_eth_mac_tcp(
+        gw_mac,
+        src1_mac,
+        yt_ip,
+        src1,
+        TcpOpts {
+            src_port: 443,
+            dst_port: 51011,
+            seq: 101,
+            ack: 2 + yt_ch.len() as u32,
+            flags: 0x18,
+            window: 65535,
+        },
+        &yt_sh,
+    ));
+
+    // Source 2 -> Cast LAN media port 8009 + reply
+    push_frame(make_eth_mac_tcp(
+        src2_mac,
+        cast_mac,
+        src2,
+        cast_ip,
+        TcpOpts {
+            src_port: 51012,
+            dst_port: 8009,
+            seq: 1,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+        },
+        &[],
+    ));
+    push_frame(make_eth_mac_tcp(
+        cast_mac,
+        src2_mac,
+        cast_ip,
+        src2,
+        TcpOpts {
+            src_port: 8009,
+            dst_port: 51012,
+            seq: 50,
+            ack: 2,
+            flags: 0x12,
+            window: 65535,
+        },
+        &[],
+    ));
+
+    // Source 3: mid-stream inbound 443 -> ephemeral 37400 packet WITH NO SYN!
+    push_frame(make_eth_mac_tcp(
+        gw_mac,
+        src3_mac,
+        gh_ip,
+        src3,
+        TcpOpts {
+            src_port: 443,
+            dst_port: 37400,
+            seq: 9000,
+            ack: 500,
+            flags: 0x18,
+            window: 65535,
+        },
+        b"midstream-server-data",
+    ));
+    // Gateway ARP op=1 probe to Source 3 (must NOT turn Source 3 into TrafficRole::Both!)
+    push_frame(build_ethernet_frame(
+        gw_mac,
+        [0xff; 6],
+        0x0806,
+        &build_arp_payload(1, gw_mac, gw_ip, [0; 6], src3),
+    ));
+
+    // Source 4 -> IoT cloud MQTT 1883 + server reply
+    push_frame(make_eth_mac_tcp(
+        src4_mac,
+        gw_mac,
+        src4,
+        iot_ip,
+        TcpOpts {
+            src_port: 51014,
+            dst_port: 1883,
+            seq: 1,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+        },
+        &[],
+    ));
+    push_frame(make_eth_mac_tcp(
+        gw_mac,
+        src4_mac,
+        iot_ip,
+        src4,
+        TcpOpts {
+            src_port: 1883,
+            dst_port: 51014,
+            seq: 20,
+            ack: 2,
+            flags: 0x12,
+            window: 65535,
+        },
+        &[],
+    ));
+
+    // Source 5 -> Netflix TLS + reply
+    push_frame(make_eth_mac_tcp(
+        src5_mac,
+        gw_mac,
+        src5,
+        nf_ip,
+        TcpOpts {
+            src_port: 51015,
+            dst_port: 443,
+            seq: 1,
+            ack: 0,
+            flags: 0x18,
+            window: 65535,
+        },
+        &nf_ch,
+    ));
+
+    // All 5 sources query the shared DNS destination 1.1.1.1 (with DNS responses)
+    for (idx, (smac, sip)) in [
+        (src1_mac, src1),
+        (src2_mac, src2),
+        (src3_mac, src3),
+        (src4_mac, src4),
+        (src5_mac, src5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sport = 42000 + (idx as u16);
+        let q = build_dns_query(0x100 + (idx as u16), "shared.example.net", 1);
+        let r = build_dns_a_response(0x100 + (idx as u16), "shared.example.net", yt_ip);
+        push_frame(make_eth_mac_udp(
+            smac, gw_mac, sip, shared_dns, sport, 53, &q,
+        ));
+        push_frame(make_eth_mac_udp(
+            gw_mac, smac, shared_dns, sip, 53, sport, &r,
+        ));
+    }
+
+    let pcap_path = dir.path().join("multi_device_topo.pcap");
+    write_pcap_file(&pcap_path, DataLink::ETHERNET, &frames);
+
+    let (ui_tx, ui_rx) = bounded(16);
+    let source = OfflinePcapSource::from_path(&pcap_path).expect("open");
+    let _report = run_full_source_pipeline_with_ui(
+        Box::new(source),
+        FullAnalysisOptions {
+            evidence_dir: dir.path().join("ev"),
+            sqlite_path: None,
+            is_live: false,
+            enable_evidence_slicer: false,
+            ..FullAnalysisOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(ui_tx),
+    )
+    .expect("pipeline");
+
+    let mut snap = None;
+    while let Ok(s) = ui_rx.try_recv() {
+        snap = Some(s);
+    }
+    let snap = snap.expect("ui snapshot");
+    let topo = &snap.topology;
+
+    assert_eq!(
+        topo.source_count, 5,
+        "expected exact 5 sources, got {topo:?}"
+    );
+    assert_eq!(topo.destination_count, 6, "expected 6 destinations");
+    assert_eq!(topo.gateway_count, 1, "expected 1 gateway");
+    assert_eq!(
+        topo.bidirectional_count, 0,
+        "replies and ARP probes must NOT produce false Both nodes"
+    );
+    assert_eq!(topo.source_mappings.len(), 5);
+    for sm in &topo.source_mappings {
+        assert_eq!(sm.source_role, TrafficRole::Source);
+        assert_eq!(
+            sm.destinations.len(),
+            2,
+            "each source talks to 2 destinations (its target + shared DNS), got {:?}",
+            sm.destinations
+        );
+    }
+
+    let n_src3 = topo
+        .nodes
+        .iter()
+        .find(|n| n.id == "192.168.29.13")
+        .expect("src3");
+    assert_eq!(n_src3.role, TrafficRole::Source);
+    assert_eq!(n_src3.category, DeviceCategory::Workstation);
+
+    let n_gh = topo
+        .nodes
+        .iter()
+        .find(|n| n.id == "140.82.114.25")
+        .expect("gh");
+    assert_eq!(n_gh.role, TrafficRole::Destination);
+    assert!(
+        n_gh.mac.is_none(),
+        "public server must never get gateway router MAC stamped onto it"
+    );
+
+    let n_gw = topo
+        .nodes
+        .iter()
+        .find(|n| n.id == "192.168.29.1")
+        .expect("gw");
+    assert_eq!(n_gw.role, TrafficRole::Gateway);
+    assert_eq!(n_gw.category, DeviceCategory::Gateway);
+
+    // Check DOT generation, escaping, constraint=false on return edges, and Graphviz compilation
+    let mut dot_snap = topo.clone();
+    dot_snap
+        .edges
+        .push(pktwatch::incident::topology::TopologyEdge {
+            src_id: "140.82.114.25".to_string(),
+            dst_id: "192.168.29.13".to_string(),
+            packets: 1,
+            bytes: 60,
+            protocols: vec!["TCP".to_string()],
+            top_ports: vec![37400],
+            top_sni: Some("evil\"<inj>{a|b}".to_string()),
+            pqc_status: None,
+            max_severity: None,
+            last_seen_ns: 2_000_000_000,
+            active_recent: true,
+        });
+    let full_dot = dot_snap.to_dot();
+    assert!(full_dot.starts_with("digraph pktwatch_network {"));
+    assert!(full_dot.contains("subgraph cluster_sources"));
+    assert!(full_dot.contains("subgraph cluster_gateway"));
+    assert!(full_dot.contains("subgraph cluster_destinations"));
+    assert!(full_dot.contains("constraint=false"));
+    assert!(full_dot.contains("\\\"\\<inj\\>\\{a\\|b\\}"));
+
+    for tool in ["/usr/bin/dot", "/usr/bin/twopi"] {
+        if Path::new(tool).exists() {
+            let mut child = std::process::Command::new(tool)
+                .arg("-Tsvg")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn graphviz");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(full_dot.as_bytes())
+                .expect("write dot");
+            let out = child.wait_with_output().expect("wait");
+            assert!(
+                out.status.success(),
+                "{tool} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("<svg"));
+        }
+    }
+
+    // Bounded capacity verification (>256 nodes, >512 edges)
+    let mut bounded_topo = NetworkTopology::new();
+    let mut analyzer = pktwatch::decode::analyzer::ProtocolAnalyzer::default();
+    for i in 0..600u16 {
+        let a = ((i / 250) + 1) as u8;
+        let b = ((i % 250) + 1) as u8;
+        let raw = RawPacket {
+            index: u64::from(i) + 1,
+            timestamp_ns: i64::from(i) * 1_000_000,
+            link_type: LinkType::Ethernet,
+            orig_len: 54,
+            data: make_eth_mac_tcp(
+                src1_mac,
+                gw_mac,
+                Ipv4Addr::new(10, 2, a, b),
+                Ipv4Addr::new(93, 184, a, b),
+                TcpOpts {
+                    src_port: 40000 + i,
+                    dst_port: 443,
+                    seq: 1,
+                    ack: 0,
+                    flags: 0x02,
+                    window: 65535,
+                },
+                &[],
+            ),
+            interface: Some("eth0".to_string()),
+        };
+        let dec = dissect_packet(&raw).expect("dissect");
+        let an = analyzer.process_packet(dec);
+        bounded_topo.observe(&an, None);
+    }
+    assert!(bounded_topo.node_count() <= MAX_TOPOLOGY_NODES);
+    assert!(bounded_topo.edge_count() <= MAX_TOPOLOGY_EDGES);
+
+    // TUI Tab 6 & Inspector [2]/[3] checks at 80x24 and 160x45
+    let tui_ev_dir = dir.path().join("tui_ev");
+    let mut app =
+        AppState::new(snap.clone(), None).with_runtime_context(tui_ev_dir.clone(), false, None);
+    app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, Tab::NetworkMap);
+
+    for (w, h) in [(80u16, 24u16), (160u16, 45u16)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("tb");
+        term.draw(|f| render(f, &mut app)).expect("render tab6");
+    }
+
+    // Wrap across all 6 tabs via Tab and BackTab
+    app.active_tab = Tab::Packets;
+    for expected in [
+        Tab::Alerts,
+        Tab::Flows,
+        Tab::Pqc,
+        Tab::Beacons,
+        Tab::NetworkMap,
+        Tab::Packets,
+    ] {
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.active_tab, expected);
+    }
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(app.active_tab, Tab::NetworkMap);
+
+    // Toggle layout, cycle filter, switch focus, check destinations list, jump to Inspector
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert_eq!(app.netmap_layout, NetworkLayoutMode::RadialHub);
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.netmap_filter, NetworkRoleFilter::SourcesOnly);
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.netmap_focus, NetworkPaneFocus::Interactions);
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(app.netmap_focus, NetworkPaneFocus::Nodes);
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(tui_ev_dir.join("network_full.dot").exists());
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    if Path::new("/usr/bin/dot").exists() || Path::new("/usr/bin/twopi").exists() {
+        assert!(tui_ev_dir.join("network_full.svg").exists());
+    }
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, UiMode::Inspector(InspectorTab::Tree));
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert!(app.inspector_dot_visual);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert!(!app.inspector_dot_visual);
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert_eq!(app.inspector_scope, InspectorScope::FullScope);
+
+    // Verify --web endpoints: /api/snapshot.json and /api/topology.dot and /
+    let web_stop = Arc::new(AtomicBool::new(false));
+    let init_json = serde_json::to_string(&snap).expect("json");
+    let mut web = WebServerHandle::start(0, init_json, Arc::clone(&web_stop)).expect("web");
+
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect snapshot");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(
+            b"GET /api/snapshot.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let val: serde_json::Value = serde_json::from_str(body).expect("valid snapshot json");
+        assert_eq!(val["topology"]["source_count"], 5);
+        assert_eq!(val["topology"]["destination_count"], 6);
+        assert!(val["topology"]["nodes"]
+            .as_array()
+            .is_some_and(|a| a.len() == 12));
+        assert!(val["topology"]["edges"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+        assert!(val["topology"]["source_mappings"]
+            .as_array()
+            .is_some_and(|a| a.len() == 5));
+    }
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect dot");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(
+            b"GET /api/topology.dot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("digraph pktwatch_network"));
+        assert!(resp.contains("subgraph cluster_sources"));
+        assert!(resp.contains("subgraph cluster_gateway"));
+        assert!(resp.contains("subgraph cluster_destinations"));
+    }
+    {
+        let mut s = TcpStream::connect(web.addr).expect("connect html");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut html = String::new();
+        s.read_to_string(&mut html).unwrap();
+        assert!(html.contains("Full-Scope Network"));
+        assert!(html.contains("Per-Flow Focus"));
+        assert!(html.contains("/api/topology.dot"));
+        assert!(html.contains("textContent"));
+        assert!(
+            !html.contains("innerHTML"),
+            "must use strict DOM APIs without innerHTML"
+        );
+    }
+    web.stop();
+}

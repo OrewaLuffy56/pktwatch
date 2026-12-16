@@ -1,5 +1,6 @@
 pub mod slicer;
 pub mod storyboard;
+pub mod topology;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::attribution::{L4Proto as AttrL4Proto, ProcessAttributor, ProcessInfo};
+use crate::config::Severity;
 use crate::decode::analyzer::{AppEvent, PacketAnalysis};
 use crate::decode::dns::DnsRdata;
 use crate::decode::enrich::{iana_service_name, IpEnricher};
@@ -19,6 +21,9 @@ use crate::detect::beacon::BeaconEvaluation;
 use crate::detect::rules::BoundedMap;
 use crate::detect::ActiveAlert;
 use crate::incident::storyboard::IncidentStoryboard;
+use crate::incident::topology::{
+    orient_flow_endpoints, FlowMetaUpdate, NetworkTopology, NetworkTopologySnapshot,
+};
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
 pub const MAX_TRANSCRIPT_SESSIONS: usize = 2_000;
@@ -271,6 +276,7 @@ pub struct CorrelationHub {
     session_swimlanes: BoundedMap<SessionKey, Vec<SwimlaneEvent>>,
     session_path_meta: BoundedMap<SessionKey, SessionPathMeta>,
     enricher: IpEnricher,
+    topology: NetworkTopology,
 }
 
 impl Default for CorrelationHub {
@@ -297,6 +303,7 @@ impl CorrelationHub {
             session_swimlanes: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
             session_path_meta: BoundedMap::new(MAX_TRANSCRIPT_SESSIONS),
             enricher: IpEnricher::from_mmdb_paths(mmdb_paths),
+            topology: NetworkTopology::new(),
         }
     }
 
@@ -304,8 +311,24 @@ impl CorrelationHub {
         self.enricher = enricher;
     }
 
-    fn is_likely_server_port(port: u16) -> bool {
-        port > 0 && (port < 1024 || matches!(port, 3306 | 5432 | 6379 | 8080 | 8443 | 9090))
+    pub fn set_live_os_hints(&mut self, is_live: bool) {
+        if is_live {
+            self.topology.enable_live_os_hints();
+        }
+    }
+
+    pub fn topology_snapshot(&self) -> NetworkTopologySnapshot {
+        self.topology.snapshot()
+    }
+
+    pub fn record_topology_alert(
+        &mut self,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        severity: Severity,
+        is_new: bool,
+    ) {
+        self.topology.record_alert(src_ip, dst_ip, severity, is_new);
     }
 
     fn proto_code_and_label(proto: L4Proto) -> (u8, &'static str, Option<AttrL4Proto>) {
@@ -488,6 +511,32 @@ impl CorrelationHub {
     }
 
     pub fn observe(&mut self, analysis: &PacketAnalysis, attributor: &dyn ProcessAttributor) {
+        // Observe all packets (including ARP!) in global NetworkTopology BEFORE Ip-only tracking
+        let existing_flow = match (&analysis.decoded.network, &analysis.decoded.transport) {
+            (
+                Some(NetworkInfo::Ip {
+                    src_ip,
+                    dst_ip,
+                    proto,
+                    ..
+                }),
+                tr,
+            ) => {
+                let (sp, dp) = match tr {
+                    Some(TransportInfo::Tcp(t)) => (t.src_port, t.dst_port),
+                    Some(TransportInfo::Udp(u)) => (u.src_port, u.dst_port),
+                    _ => (0, 0),
+                };
+                let (proto_code, _, _) = Self::proto_code_and_label(*proto);
+                let sk = SessionKey::new(*src_ip, sp, *dst_ip, dp, proto_code);
+                self.tracked_flows
+                    .get(&sk)
+                    .map(|f| (f.client_ip, f.client_port, f.server_ip, f.server_port))
+            }
+            _ => None,
+        };
+        self.topology.observe(analysis, existing_flow);
+
         if let Some(NetworkInfo::Ip {
             src_ip,
             dst_ip,
@@ -496,15 +545,10 @@ impl CorrelationHub {
             ..
         }) = &analysis.decoded.network
         {
-            let (src_port, dst_port, is_syn_only, is_syn_ack) = match &analysis.decoded.transport {
-                Some(TransportInfo::Tcp(t)) => (
-                    t.src_port,
-                    t.dst_port,
-                    t.flags.is_syn_only(),
-                    t.flags.is_syn_ack(),
-                ),
-                Some(TransportInfo::Udp(u)) => (u.src_port, u.dst_port, false, false),
-                _ => (0, 0, false, false),
+            let (src_port, dst_port) = match &analysis.decoded.transport {
+                Some(TransportInfo::Tcp(t)) => (t.src_port, t.dst_port),
+                Some(TransportInfo::Udp(u)) => (u.src_port, u.dst_port),
+                _ => (0, 0),
             };
 
             let counters = self
@@ -519,15 +563,23 @@ impl CorrelationHub {
             let session_key = SessionKey::new(*src_ip, src_port, *dst_ip, dst_port, proto_code);
             let ts_ns = analysis.decoded.timestamp_ns;
 
-            let (init_c_ip, init_c_port, init_s_ip, init_s_port) = if is_syn_only {
-                (*src_ip, src_port, *dst_ip, dst_port)
-            } else if is_syn_ack
-                || (Self::is_likely_server_port(src_port) && !Self::is_likely_server_port(dst_port))
-            {
-                (*dst_ip, dst_port, *src_ip, src_port)
-            } else {
-                (*src_ip, src_port, *dst_ip, dst_port)
-            };
+            let existing_dir = self
+                .tracked_flows
+                .get(&session_key)
+                .map(|f| (f.client_ip, f.client_port, f.server_ip, f.server_port));
+            let oriented = orient_flow_endpoints(
+                *src_ip,
+                src_port,
+                *dst_ip,
+                dst_port,
+                analysis,
+                existing_dir,
+                self.topology.local_ips(),
+            );
+            let init_c_ip = oriented.initiator_ip;
+            let init_c_port = oriented.initiator_port;
+            let init_s_ip = oriented.responder_ip;
+            let init_s_port = oriented.responder_port;
 
             let (
                 direction,
@@ -785,6 +837,21 @@ impl CorrelationHub {
                         .get_or_insert_with(tls_key, || updated.clone());
                     *slot = updated;
                 }
+            }
+
+            // Sync enriched process / SNI / ASN / Geo / PQC metadata into global NetworkTopology
+            let dns_fallback = self.dns_ip_to_domain.get(&flow_server_ip).cloned();
+            if let Some(tf) = self.tracked_flows.get(&session_key) {
+                let sni_ref = tf.sni.as_deref().or(dns_fallback.as_deref());
+                self.topology.enrich_flow_meta(FlowMetaUpdate {
+                    client_ip: tf.client_ip,
+                    server_ip: tf.server_ip,
+                    process: tf.process.as_ref(),
+                    sni: sni_ref,
+                    asn_info: tf.asn_info.as_deref(),
+                    country: tf.country.as_deref(),
+                    pqc_status: tf.pqc_status,
+                });
             }
         }
     }

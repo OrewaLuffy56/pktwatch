@@ -41,6 +41,7 @@ use crate::decode::{ByteSpan, L4Proto, NetworkInfo, TransportInfo};
 use crate::detect::beacon::BeaconEvaluation;
 use crate::incident::slicer::EvidenceSlicer;
 use crate::incident::storyboard::IncidentStoryboard;
+use crate::incident::topology::{NetworkTopologySnapshot, TopologyEdge, TopologyNode, TrafficRole};
 use crate::incident::{FlowTraceKey, StreamDirection, TrackedFlow, UiFlowTrace};
 use crate::{PqcPostureSummary, TlsSessionSummary};
 
@@ -59,15 +60,17 @@ pub enum Tab {
     Flows = 2,
     Pqc = 3,
     Beacons = 4,
+    NetworkMap = 5,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Packets,
         Tab::Alerts,
         Tab::Flows,
         Tab::Pqc,
         Tab::Beacons,
+        Tab::NetworkMap,
     ];
 
     pub fn title(self) -> &'static str {
@@ -77,6 +80,7 @@ impl Tab {
             Self::Flows => "3 Flows & Top Talkers",
             Self::Pqc => "4 PQC TLS Posture",
             Self::Beacons => "5 Beacon Monitor",
+            Self::NetworkMap => "6 Network Map",
         }
     }
 
@@ -87,6 +91,7 @@ impl Tab {
             Self::Flows => "3 Flows",
             Self::Pqc => "4 PQC",
             Self::Beacons => "5 Beacons",
+            Self::NetworkMap => "6 NetMap",
         }
     }
 
@@ -96,17 +101,94 @@ impl Tab {
             Self::Alerts => Self::Flows,
             Self::Flows => Self::Pqc,
             Self::Pqc => Self::Beacons,
-            Self::Beacons => Self::Packets,
+            Self::Beacons => Self::NetworkMap,
+            Self::NetworkMap => Self::Packets,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Packets => Self::Beacons,
+            Self::Packets => Self::NetworkMap,
             Self::Alerts => Self::Packets,
             Self::Flows => Self::Alerts,
             Self::Pqc => Self::Flows,
             Self::Beacons => Self::Pqc,
+            Self::NetworkMap => Self::Beacons,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkLayoutMode {
+    SrcDstSplit,
+    RadialHub,
+}
+
+impl NetworkLayoutMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::SrcDstSplit => Self::RadialHub,
+            Self::RadialHub => Self::SrcDstSplit,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SrcDstSplit => "Src->Dst Split",
+            Self::RadialHub => "Radial Hub",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkRoleFilter {
+    All,
+    SourcesOnly,
+    DestinationsOnly,
+}
+
+impl NetworkRoleFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::SourcesOnly,
+            Self::SourcesOnly => Self::DestinationsOnly,
+            Self::DestinationsOnly => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::SourcesOnly => "Sources Only",
+            Self::DestinationsOnly => "Destinations Only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkPaneFocus {
+    Nodes,
+    Interactions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorScope {
+    PerFlow,
+    FullScope,
+}
+
+impl InspectorScope {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::PerFlow => Self::FullScope,
+            Self::FullScope => Self::PerFlow,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PerFlow => "Per-Flow",
+            Self::FullScope => "Full-Scope",
         }
     }
 }
@@ -214,6 +296,10 @@ pub struct UiHitboxes {
     pub dashboard_body: Rect,
     pub dashboard_scroll_offset: usize,
     pub dashboard_card_height: u16,
+    pub netmap_left_pane: Rect,
+    pub netmap_right_pane: Rect,
+    pub netmap_interaction_body: Rect,
+    pub netmap_interaction_offset: usize,
     pub inspector_tabs: Vec<(InspectorTab, Rect)>,
     pub inspector_tree_body: Rect,
     pub inspector_tree_offset: usize,
@@ -329,6 +415,7 @@ pub struct UiSnapshot {
     pub hrr_downgrade_count: usize,
     pub beacons: Vec<BeaconSnapshotRow>,
     pub flow_traces: Vec<UiFlowTrace>,
+    pub topology: NetworkTopologySnapshot,
     pub web_url: Option<String>,
 }
 
@@ -357,6 +444,17 @@ pub struct AppState {
 
     pub selected_beacon: usize,
     pub beacon_detail_expanded: bool,
+
+    pub netmap_layout: NetworkLayoutMode,
+    pub netmap_filter: NetworkRoleFilter,
+    pub netmap_focus: NetworkPaneFocus,
+    pub selected_netmap_node: usize,
+    pub selected_netmap_node_id: Option<String>,
+    pub selected_netmap_interaction: usize,
+
+    pub inspector_scope: InspectorScope,
+    pub inspector_dot_visual: bool,
+    pub inspector_flow_override: Option<FlowTraceKey>,
 
     pub filter_editing: bool,
     pub filter_input: String,
@@ -418,6 +516,15 @@ impl AppState {
             pqc_detail_expanded: false,
             selected_beacon: 0,
             beacon_detail_expanded: false,
+            netmap_layout: NetworkLayoutMode::SrcDstSplit,
+            netmap_filter: NetworkRoleFilter::All,
+            netmap_focus: NetworkPaneFocus::Nodes,
+            selected_netmap_node: 0,
+            selected_netmap_node_id: None,
+            selected_netmap_interaction: 0,
+            inspector_scope: InspectorScope::PerFlow,
+            inspector_dot_visual: true,
+            inspector_flow_override: None,
             filter_editing: false,
             filter_input,
             filter_error: None,
@@ -492,7 +599,77 @@ impl AppState {
             let count = self.filtered_packet_indices().len();
             self.selected_packet = count.saturating_sub(1);
         }
+        if let Some(target_id) = self.selected_netmap_node_id.clone() {
+            let nodes = self.filtered_netmap_nodes();
+            if let Some(pos) = nodes.iter().position(|n| n.id == target_id) {
+                self.selected_netmap_node = pos;
+            }
+        }
         self.clamp_selections();
+    }
+
+    pub fn filtered_netmap_nodes(&self) -> Vec<&TopologyNode> {
+        self.snapshot
+            .topology
+            .nodes
+            .iter()
+            .filter(|n| match self.netmap_filter {
+                NetworkRoleFilter::All => true,
+                NetworkRoleFilter::SourcesOnly => {
+                    matches!(n.role, TrafficRole::Source | TrafficRole::Both)
+                }
+                NetworkRoleFilter::DestinationsOnly => {
+                    matches!(n.role, TrafficRole::Destination | TrafficRole::Both)
+                }
+            })
+            .collect()
+    }
+
+    pub fn selected_netmap_node_item(&self) -> Option<&TopologyNode> {
+        let nodes = self.filtered_netmap_nodes();
+        nodes
+            .get(self.selected_netmap_node)
+            .or_else(|| nodes.first())
+            .copied()
+    }
+
+    pub fn netmap_interactions_for_node<'a>(
+        &'a self,
+        node: &TopologyNode,
+    ) -> Vec<(&'a TopologyEdge, bool)> {
+        match node.role {
+            TrafficRole::Source | TrafficRole::Both => self
+                .snapshot
+                .topology
+                .edges
+                .iter()
+                .filter(|e| e.src_id == node.id)
+                .map(|e| (e, true))
+                .collect(),
+            TrafficRole::Destination => self
+                .snapshot
+                .topology
+                .edges
+                .iter()
+                .filter(|e| e.dst_id == node.id)
+                .map(|e| (e, false))
+                .collect(),
+            TrafficRole::Gateway => self
+                .snapshot
+                .topology
+                .edges
+                .iter()
+                .filter(|e| e.src_id == node.id || e.dst_id == node.id)
+                .map(|e| (e, e.src_id == node.id))
+                .collect(),
+        }
+    }
+
+    fn sync_netmap_node_id(&mut self) {
+        self.selected_netmap_node_id = self
+            .filtered_netmap_nodes()
+            .get(self.selected_netmap_node)
+            .map(|n| n.id.clone());
     }
 
     pub fn filtered_packet_indices(&self) -> Vec<usize> {
@@ -565,6 +742,17 @@ impl AppState {
     }
 
     pub fn inspected_flow(&self) -> Option<&TrackedFlow> {
+        if let Some(ftk) = &self.inspector_flow_override {
+            if let Some(f) = self.snapshot.flows.iter().find(|f| {
+                f.client_ip == ftk.client_ip
+                    && f.client_port == ftk.client_port
+                    && f.server_ip == ftk.server_ip
+                    && f.server_port == ftk.server_port
+                    && f.proto == ftk.proto
+            }) {
+                return Some(f);
+            }
+        }
         match self.active_tab {
             Tab::Flows => {
                 let sorted = self.sorted_flow_indices();
@@ -623,7 +811,36 @@ impl AppState {
                         && f.server_port == tup.dst_port
                 })
             }
+            Tab::NetworkMap => {
+                let node = self.selected_netmap_node_item()?;
+                let interactions = self.netmap_interactions_for_node(node);
+                let (edge, _) = interactions.get(self.selected_netmap_interaction)?;
+                self.find_matching_flow_for_edge(edge)
+            }
         }
+    }
+
+    fn find_matching_flow_for_edge(&self, edge: &TopologyEdge) -> Option<&TrackedFlow> {
+        let src_ip: IpAddr = edge.src_id.parse().ok()?;
+        let dst_ip: IpAddr = edge.dst_id.parse().ok()?;
+        let sorted = self.sorted_flow_indices();
+        let matches_pair = |f: &&TrackedFlow| {
+            (f.client_ip == src_ip && f.server_ip == dst_ip)
+                || (f.client_ip == dst_ip && f.server_ip == src_ip)
+        };
+        if let Some(&port) = edge.top_ports.first() {
+            if let Some(exact) = sorted
+                .iter()
+                .filter_map(|&idx| self.snapshot.flows.get(idx))
+                .find(|f| matches_pair(f) && (f.server_port == port || f.client_port == port))
+            {
+                return Some(exact);
+            }
+        }
+        sorted
+            .iter()
+            .filter_map(|&idx| self.snapshot.flows.get(idx))
+            .find(matches_pair)
     }
 
     pub fn inspected_flow_trace(&self) -> Option<&UiFlowTrace> {
@@ -748,6 +965,32 @@ impl AppState {
                 .selected_beacon
                 .min(self.snapshot.beacons.len().saturating_sub(1));
         }
+
+        let net_len = self.filtered_netmap_nodes().len();
+        if net_len == 0 {
+            self.selected_netmap_node = 0;
+            self.selected_netmap_node_id = None;
+            self.selected_netmap_interaction = 0;
+        } else {
+            self.selected_netmap_node = self.selected_netmap_node.min(net_len.saturating_sub(1));
+            let node_opt = self
+                .filtered_netmap_nodes()
+                .get(self.selected_netmap_node)
+                .copied()
+                .cloned();
+            let int_len = node_opt
+                .as_ref()
+                .map(|n| self.netmap_interactions_for_node(n).len())
+                .unwrap_or(0);
+            if int_len == 0 {
+                self.selected_netmap_interaction = 0;
+            } else {
+                self.selected_netmap_interaction = self
+                    .selected_netmap_interaction
+                    .min(int_len.saturating_sub(1));
+            }
+            self.selected_netmap_node_id = node_opt.map(|n| n.id);
+        }
     }
 
     fn current_list_len(&self) -> usize {
@@ -757,6 +1000,13 @@ impl AppState {
             Tab::Flows => self.snapshot.flows.len(),
             Tab::Pqc => group_pqc_sessions(&self.snapshot.tls_sessions).len(),
             Tab::Beacons => self.snapshot.beacons.len(),
+            Tab::NetworkMap => match self.netmap_focus {
+                NetworkPaneFocus::Nodes => self.filtered_netmap_nodes().len(),
+                NetworkPaneFocus::Interactions => self
+                    .selected_netmap_node_item()
+                    .map(|n| self.netmap_interactions_for_node(n).len())
+                    .unwrap_or(0),
+            },
         }
     }
 
@@ -767,6 +1017,10 @@ impl AppState {
             Tab::Flows => &mut self.selected_flow,
             Tab::Pqc => &mut self.selected_pqc,
             Tab::Beacons => &mut self.selected_beacon,
+            Tab::NetworkMap => match self.netmap_focus {
+                NetworkPaneFocus::Nodes => &mut self.selected_netmap_node,
+                NetworkPaneFocus::Interactions => &mut self.selected_netmap_interaction,
+            },
         }
     }
 
@@ -777,6 +1031,7 @@ impl AppState {
             return;
         }
         let max_idx = len.saturating_sub(1);
+        let prev_node = self.selected_netmap_node;
         let sel = self.current_selection_mut();
         if delta < 0 {
             *sel = sel.saturating_sub(delta.unsigned_abs());
@@ -784,6 +1039,13 @@ impl AppState {
             *sel = sel.saturating_add(delta as usize).min(max_idx);
         }
         if self.active_tab == Tab::Packets {
+            self.clamp_selections();
+        } else if self.active_tab == Tab::NetworkMap
+            && self.netmap_focus == NetworkPaneFocus::Nodes
+            && self.selected_netmap_node != prev_node
+        {
+            self.selected_netmap_interaction = 0;
+            self.sync_netmap_node_id();
             self.clamp_selections();
         }
     }
@@ -852,6 +1114,17 @@ impl AppState {
                     "ip=={} and port=={}",
                     b.eval.tuple.src_ip, b.eval.tuple.dst_port
                 )
+            }
+            Tab::NetworkMap => {
+                let Some(node) = self.selected_netmap_node_item() else {
+                    return;
+                };
+                let interactions = self.netmap_interactions_for_node(node);
+                if let Some((edge, _)) = interactions.get(self.selected_netmap_interaction) {
+                    format!("ip=={} and ip=={}", edge.src_id, edge.dst_id)
+                } else {
+                    format!("ip=={}", node.id)
+                }
             }
         };
 
@@ -992,8 +1265,30 @@ impl AppState {
         }
     }
 
+    pub fn is_full_scope_graph(&self) -> bool {
+        (self.mode == UiMode::Dashboard && self.active_tab == Tab::NetworkMap)
+            || (matches!(self.mode, UiMode::Inspector(_))
+                && self.inspector_scope == InspectorScope::FullScope)
+    }
+
+    pub fn active_inspector_dot(&self) -> String {
+        if self.is_full_scope_graph() {
+            self.snapshot.topology.to_dot()
+        } else {
+            self.inspected_dot()
+        }
+    }
+
+    fn export_dot_filename_stem(&self) -> String {
+        if self.is_full_scope_graph() {
+            "network_full".to_string()
+        } else {
+            format!("flow_{}", self.export_file_id())
+        }
+    }
+
     fn copy_dot_to_clipboard(&mut self) {
-        let dot = self.inspected_dot();
+        let dot = self.active_inspector_dot();
         self.last_copied_dot = Some(dot.clone());
 
         // Emit OSC 52 sequence when writing to a real terminal (avoid polluting test output)
@@ -1010,13 +1305,13 @@ impl AppState {
     }
 
     fn save_dot_file(&mut self) -> Option<PathBuf> {
-        let dot = self.inspected_dot();
+        let dot = self.active_inspector_dot();
         if fs::create_dir_all(&self.evidence_dir).is_err() {
             self.status_message = Some("Failed to create evidence dir for DOT".to_string());
             return None;
         }
-        let id = self.export_file_id();
-        let path = self.evidence_dir.join(format!("flow_{id}.dot"));
+        let stem = self.export_dot_filename_stem();
+        let path = self.evidence_dir.join(format!("{stem}.dot"));
         match fs::write(&path, dot) {
             Ok(()) => {
                 self.status_message = Some(format!("Saved DOT -> {}", path.display()));
@@ -1029,30 +1324,47 @@ impl AppState {
         }
     }
 
-    fn render_dot_svg(&mut self) {
-        let dot = self.inspected_dot();
-        if fs::create_dir_all(&self.evidence_dir).is_err() {
-            self.status_message = Some("Failed to create evidence dir for SVG".to_string());
-            return;
-        }
-        let id = self.export_file_id();
-        let svg_path = self.evidence_dir.join(format!("flow_{id}.svg"));
-        let Ok(mut child) = Command::new("dot")
+    fn run_graphviz_svg(cmd_name: &str, dot: &str) -> Result<Vec<u8>, String> {
+        let mut child = Command::new(cmd_name)
             .arg("-Tsvg")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-        else {
-            self.status_message =
-                Some("Graphviz `dot` not found; save `.dot` with [s] instead".to_string());
-            return;
-        };
+            .map_err(|e| format!("`{cmd_name}` unavailable: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(dot.as_bytes());
         }
-        match child.wait_with_output() {
-            Ok(out) if out.status.success() => match fs::write(&svg_path, &out.stdout) {
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{cmd_name} execution error: {e}"))?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            Err(format!("{cmd_name} -Tsvg failed: {}", err_txt.trim()))
+        }
+    }
+
+    fn render_dot_svg(&mut self) {
+        let dot = self.active_inspector_dot();
+        if fs::create_dir_all(&self.evidence_dir).is_err() {
+            self.status_message = Some("Failed to create evidence dir for SVG".to_string());
+            return;
+        }
+        let stem = self.export_dot_filename_stem();
+        let svg_path = self.evidence_dir.join(format!("{stem}.svg"));
+        let prefer_twopi =
+            self.is_full_scope_graph() && self.netmap_layout == NetworkLayoutMode::RadialHub;
+
+        let render_res = if prefer_twopi {
+            Self::run_graphviz_svg("twopi", &dot).or_else(|_| Self::run_graphviz_svg("dot", &dot))
+        } else {
+            Self::run_graphviz_svg("dot", &dot)
+        };
+
+        match render_res {
+            Ok(svg_bytes) => match fs::write(&svg_path, &svg_bytes) {
                 Ok(()) => {
                     self.status_message = Some(format!("Rendered SVG -> {}", svg_path.display()));
                 }
@@ -1060,12 +1372,8 @@ impl AppState {
                     self.status_message = Some(format!("Write SVG error: {err}"));
                 }
             },
-            Ok(out) => {
-                let err_txt = String::from_utf8_lossy(&out.stderr);
-                self.status_message = Some(format!("dot -Tsvg failed: {}", err_txt.trim()));
-            }
-            Err(err) => {
-                self.status_message = Some(format!("dot execution error: {err}"));
+            Err(err_msg) => {
+                self.status_message = Some(format!("{err_msg}; save `.dot` with [s] instead"));
             }
         }
     }
@@ -1279,6 +1587,7 @@ impl AppState {
             KeyCode::Char('3') => self.active_tab = Tab::Flows,
             KeyCode::Char('4') => self.active_tab = Tab::Pqc,
             KeyCode::Char('5') => self.active_tab = Tab::Beacons,
+            KeyCode::Char('6') => self.active_tab = Tab::NetworkMap,
             KeyCode::Tab => self.active_tab = self.active_tab.next(),
             KeyCode::BackTab => self.active_tab = self.active_tab.prev(),
             KeyCode::Char('/') => {
@@ -1287,28 +1596,68 @@ impl AppState {
                 self.filter_input = self.active_filter_expr.clone().unwrap_or_default();
             }
             KeyCode::Char('F') => self.apply_quick_filter(),
+            KeyCode::Char('f') => {
+                if self.active_tab == Tab::NetworkMap {
+                    self.netmap_filter = self.netmap_filter.next();
+                    self.selected_netmap_node = 0;
+                    self.selected_netmap_interaction = 0;
+                    self.sync_netmap_node_id();
+                    self.clamp_selections();
+                }
+            }
             KeyCode::Char('x') | KeyCode::Char('E') => self.trigger_export(),
             KeyCode::Char(' ') => self.paused = !self.paused,
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
             KeyCode::PageDown => self.move_selection(10),
             KeyCode::PageUp => self.move_selection(-10),
-            KeyCode::Home | KeyCode::Char('g') => {
+            KeyCode::Home => {
                 *self.current_selection_mut() = 0;
+                if self.active_tab == Tab::NetworkMap
+                    && self.netmap_focus == NetworkPaneFocus::Nodes
+                {
+                    self.selected_netmap_interaction = 0;
+                    self.sync_netmap_node_id();
+                }
                 self.clamp_selections();
+            }
+            KeyCode::Char('g') => {
+                if self.active_tab == Tab::NetworkMap {
+                    self.render_dot_svg();
+                } else {
+                    *self.current_selection_mut() = 0;
+                    self.clamp_selections();
+                }
             }
             KeyCode::End | KeyCode::Char('G') => {
                 let len = self.current_list_len();
                 *self.current_selection_mut() = len.saturating_sub(1);
+                if self.active_tab == Tab::NetworkMap
+                    && self.netmap_focus == NetworkPaneFocus::Nodes
+                {
+                    self.selected_netmap_interaction = 0;
+                    self.sync_netmap_node_id();
+                }
                 self.clamp_selections();
             }
-            KeyCode::Left | KeyCode::Char('h') => {
-                if self.active_tab == Tab::Packets {
+            KeyCode::Left => {
+                if self.active_tab == Tab::NetworkMap {
+                    self.netmap_focus = NetworkPaneFocus::Nodes;
+                } else if self.active_tab == Tab::Packets {
                     self.selected_layer = self.selected_layer.saturating_sub(1);
                 }
             }
-            KeyCode::Right | KeyCode::Char('l') => {
-                if self.active_tab == Tab::Packets {
+            KeyCode::Char('h') => {
+                if self.active_tab == Tab::NetworkMap {
+                    self.netmap_focus = NetworkPaneFocus::Nodes;
+                } else if self.active_tab == Tab::Packets {
+                    self.selected_layer = self.selected_layer.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if self.active_tab == Tab::NetworkMap {
+                    self.netmap_focus = NetworkPaneFocus::Interactions;
+                } else if self.active_tab == Tab::Packets {
                     let max_layer = self
                         .filtered_packet_indices()
                         .get(self.selected_packet)
@@ -1317,8 +1666,31 @@ impl AppState {
                     self.selected_layer = self.selected_layer.saturating_add(1).min(max_layer);
                 }
             }
+            KeyCode::Char('l') => {
+                if self.active_tab == Tab::NetworkMap {
+                    self.netmap_layout = self.netmap_layout.toggle();
+                    self.status_message = Some(format!(
+                        "Network Map layout: {}",
+                        self.netmap_layout.label()
+                    ));
+                } else if self.active_tab == Tab::Packets {
+                    let max_layer = self
+                        .filtered_packet_indices()
+                        .get(self.selected_packet)
+                        .and_then(|&idx| self.snapshot.packets.get(idx))
+                        .map_or(0, |p| p.layers.len().saturating_sub(1));
+                    self.selected_layer = self.selected_layer.saturating_add(1).min(max_layer);
+                }
+            }
+            KeyCode::Char('y') => {
+                if self.active_tab == Tab::NetworkMap {
+                    self.copy_dot_to_clipboard();
+                }
+            }
             KeyCode::Char('s') => {
-                if self.active_tab == Tab::Flows {
+                if self.active_tab == Tab::NetworkMap {
+                    let _ = self.save_dot_file();
+                } else if self.active_tab == Tab::Flows {
                     self.flow_sort_by_packets = !self.flow_sort_by_packets;
                 }
             }
@@ -1328,9 +1700,58 @@ impl AppState {
                 }
             }
             KeyCode::Enter => {
-                self.open_inspector_for_selection();
+                if self.active_tab == Tab::NetworkMap {
+                    self.open_netmap_selection();
+                } else {
+                    self.inspector_flow_override = None;
+                    self.inspector_scope = InspectorScope::PerFlow;
+                    self.open_inspector_for_selection();
+                }
             }
             _ => {}
+        }
+    }
+
+    pub fn open_netmap_selection(&mut self) {
+        let Some(node) = self.selected_netmap_node_item().cloned() else {
+            return;
+        };
+        let interactions = self.netmap_interactions_for_node(&node);
+        let Some((edge, _)) = interactions
+            .get(self.selected_netmap_interaction)
+            .or_else(|| interactions.first())
+        else {
+            if let Ok(ip) = node.id.parse::<IpAddr>() {
+                let expr = format!("ip=={ip}");
+                if let Ok(df) = DisplayFilter::parse(&expr) {
+                    self.active_filter = Some(df);
+                    self.active_filter_expr = Some(expr.clone());
+                    self.filter_input = expr;
+                    self.filter_error = None;
+                    self.active_tab = Tab::Packets;
+                    self.selected_packet = 0;
+                    self.clamp_selections();
+                }
+            }
+            return;
+        };
+        let edge_cloned = (*edge).clone();
+        if let Some(flow) = self.find_matching_flow_for_edge(&edge_cloned).cloned() {
+            self.inspector_flow_override = Some(FlowTraceKey::from_tracked(&flow));
+            self.inspector_scope = InspectorScope::PerFlow;
+            self.open_inspector_for_selection();
+            return;
+        }
+        let expr = format!("ip=={} and ip=={}", edge_cloned.src_id, edge_cloned.dst_id);
+        if let Ok(df) = DisplayFilter::parse(&expr) {
+            self.active_filter = Some(df);
+            self.active_filter_expr = Some(expr.clone());
+            self.filter_input = expr.clone();
+            self.filter_error = None;
+            self.active_tab = Tab::Packets;
+            self.selected_packet = 0;
+            self.clamp_selections();
+            self.status_message = Some(format!("Filtered Packets: {expr}"));
         }
     }
 
@@ -1346,6 +1767,7 @@ impl AppState {
         match key.code {
             KeyCode::Esc => {
                 self.mode = UiMode::Dashboard;
+                self.inspector_flow_override = None;
             }
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('1') => self.mode = UiMode::Inspector(InspectorTab::Tree),
@@ -1373,8 +1795,20 @@ impl AppState {
             KeyCode::Char('x') | KeyCode::Char('E') => self.trigger_export(),
             _ => match sub {
                 InspectorTab::Tree => self.handle_inspector_tree_key(key),
-                InspectorTab::Graph => {}
+                InspectorTab::Graph => {
+                    if key.code == KeyCode::Char('m') {
+                        self.inspector_scope = self.inspector_scope.toggle();
+                    }
+                }
                 InspectorTab::Dot => match key.code {
+                    KeyCode::Char('m') => {
+                        self.inspector_scope = self.inspector_scope.toggle();
+                        self.dot_scroll = 0;
+                    }
+                    KeyCode::Char('v') => {
+                        self.inspector_dot_visual = !self.inspector_dot_visual;
+                        self.dot_scroll = 0;
+                    }
                     KeyCode::Char('y') => self.copy_dot_to_clipboard(),
                     KeyCode::Char('s') => {
                         let _ = self.save_dot_file();
@@ -1518,6 +1952,45 @@ impl AppState {
                         self.active_tab = tab;
                         return;
                     }
+                }
+                if self.active_tab == Tab::NetworkMap {
+                    if Self::point_in_rect(mouse.column, mouse.row, self.hitboxes.netmap_left_pane)
+                    {
+                        self.netmap_focus = NetworkPaneFocus::Nodes;
+                    } else if Self::point_in_rect(
+                        mouse.column,
+                        mouse.row,
+                        self.hitboxes.netmap_right_pane,
+                    ) {
+                        self.netmap_focus = NetworkPaneFocus::Interactions;
+                    }
+                    let ibody = self.hitboxes.netmap_interaction_body;
+                    if Self::point_in_rect(mouse.column, mouse.row, ibody) {
+                        let rel_y = usize::from(mouse.row.saturating_sub(ibody.y));
+                        let row_idx = self
+                            .hitboxes
+                            .netmap_interaction_offset
+                            .saturating_add(rel_y);
+                        let int_len = self
+                            .selected_netmap_node_item()
+                            .map(|n| self.netmap_interactions_for_node(n).len())
+                            .unwrap_or(0);
+                        if row_idx < int_len {
+                            let now = Instant::now();
+                            let was_same = self.selected_netmap_interaction == row_idx
+                                && self.last_click.is_some_and(|(t, idx, ts)| {
+                                    t == Tab::NetworkMap
+                                        && idx == row_idx
+                                        && now.duration_since(ts) <= Duration::from_millis(500)
+                                });
+                            self.selected_netmap_interaction = row_idx;
+                            self.last_click = Some((Tab::NetworkMap, row_idx, now));
+                            if was_same {
+                                self.open_netmap_selection();
+                            }
+                        }
+                    }
+                    return;
                 }
                 let body = self.hitboxes.dashboard_body;
                 if Self::point_in_rect(mouse.column, mouse.row, body) {
@@ -1819,46 +2292,46 @@ pub fn build_packet_row(
         ),
     };
 
+    let empty_locals: HashSet<IpAddr> = HashSet::new();
     let flow_trace_key = match (&analysis.decoded.network, &analysis.decoded.transport) {
-        (
-            Some(NetworkInfo::Ip {
-                src_ip,
-                dst_ip,
-                proto,
-                ..
-            }),
-            Some(TransportInfo::Tcp(t)),
-        ) => {
-            let _ = proto;
-            let (c_ip, c_p, s_ip, s_p) = if t.flags.is_syn_only()
-                || (!t.flags.is_syn_ack() && t.dst_port < 1024 && t.src_port >= 1024)
-            {
-                (*src_ip, t.src_port, *dst_ip, t.dst_port)
-            } else if t.flags.is_syn_ack() || (t.src_port < 1024 && t.dst_port >= 1024) {
-                (*dst_ip, t.dst_port, *src_ip, t.src_port)
-            } else {
-                (*src_ip, t.src_port, *dst_ip, t.dst_port)
-            };
+        (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(TransportInfo::Tcp(t))) => {
+            let oriented = crate::incident::topology::orient_flow_endpoints(
+                *src_ip,
+                t.src_port,
+                *dst_ip,
+                t.dst_port,
+                analysis,
+                None,
+                &empty_locals,
+            );
             Some(FlowTraceKey {
-                client_ip: c_ip,
-                client_port: c_p,
-                server_ip: s_ip,
-                server_port: s_p,
+                client_ip: oriented.initiator_ip,
+                client_port: oriented.initiator_port,
+                server_ip: oriented.responder_ip,
+                server_port: oriented.responder_port,
                 proto: "TCP".to_string(),
             })
         }
         (Some(NetworkInfo::Ip { src_ip, dst_ip, .. }), Some(TransportInfo::Udp(u))) => {
-            let (c_ip, c_p, s_ip, s_p) = if u.src_port < 1024 && u.dst_port >= 1024 {
-                (*dst_ip, u.dst_port, *src_ip, u.src_port)
-            } else {
-                (*src_ip, u.src_port, *dst_ip, u.dst_port)
-            };
+            let oriented = crate::incident::topology::orient_flow_endpoints(
+                *src_ip,
+                u.src_port,
+                *dst_ip,
+                u.dst_port,
+                analysis,
+                None,
+                &empty_locals,
+            );
             Some(FlowTraceKey {
-                client_ip: c_ip,
-                client_port: c_p,
-                server_ip: s_ip,
-                server_port: s_p,
-                proto: "UDP".to_string(),
+                client_ip: oriented.initiator_ip,
+                client_port: oriented.initiator_port,
+                server_ip: oriented.responder_ip,
+                server_port: oriented.responder_port,
+                proto: if analysis.quic.is_some() {
+                    "QUIC".to_string()
+                } else {
+                    "UDP".to_string()
+                },
             })
         }
         _ => None,

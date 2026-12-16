@@ -440,6 +440,7 @@ fn build_ui_snapshot(
 
     let flows = correlation.top_flows(MAX_UI_FLOWS);
     let flow_traces = correlation.traces_for_flows(&flows);
+    let topology = correlation.topology_snapshot();
 
     UiSnapshot {
         source_label: source_label.to_string(),
@@ -461,6 +462,7 @@ fn build_ui_snapshot(
         hrr_downgrade_count,
         beacons,
         flow_traces,
+        topology,
         web_url,
     }
 }
@@ -550,6 +552,7 @@ fn run_full_source_pipeline_internal(
     };
     let mut proto_analyzer = ProtocolAnalyzer::new(ReassemblerConfig::default());
     let mut correlation = CorrelationHub::with_mmdb_paths(&options.mmdb_paths);
+    correlation.set_live_os_hints(options.is_live);
     let mut alert_engine = AlertEngine::new(options.config.clone(), options.is_live);
     let mut slicer = EvidenceSlicer::new(options.evidence_dir.clone(), &options.config.slicer);
 
@@ -622,6 +625,12 @@ fn run_full_source_pipeline_internal(
             match ev {
                 AlertEvent::New(active) => {
                     had_new_alert = true;
+                    correlation.record_topology_alert(
+                        active.candidate.src_ip,
+                        active.candidate.dst_ip,
+                        active.candidate.severity,
+                        true,
+                    );
                     if let Some(eval) = &active.candidate.beacon_eval {
                         correlation.record_beacon(eval);
                     }
@@ -688,6 +697,7 @@ fn run_full_source_pipeline_internal(
                         correlation.record_beacon(eval);
                     }
                     if let Some(sb) = storyboards.get_mut(&alert_id) {
+                        correlation.record_topology_alert(sb.src_ip, sb.dst_ip, severity, false);
                         sb.severity = severity;
                         sb.hit_count = hit_count;
                         sb.last_seen_ns = last_seen_ns;
@@ -753,7 +763,7 @@ fn run_full_source_pipeline_internal(
                 );
                 if let Some(web) = &web_handle {
                     if let Ok(json) = serde_json::to_string(&ui_snap) {
-                        web.publish_json(json);
+                        web.publish_snapshot(json, ui_snap.topology.to_dot());
                     }
                 }
                 if let Some(tx_ui) = &ui_tx {
@@ -813,7 +823,7 @@ fn run_full_source_pipeline_internal(
         );
         if let Some(web) = &web_handle {
             if let Ok(json) = serde_json::to_string(&final_snap) {
-                web.publish_json(json);
+                web.publish_snapshot(json, final_snap.topology.to_dot());
             }
         }
         if let Some(tx_ui) = &ui_tx {
