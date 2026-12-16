@@ -46,6 +46,308 @@ use synthetic_pcap::{
     build_vlan_ethernet_frame, write_pcap_file, ClientHelloSpec, TcpOpts, TlsExtSpec,
 };
 
+struct CrashBuf {
+    buf: [u8; 1024],
+    len: usize,
+}
+
+impl CrashBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 1024],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        if let (Some(dst), Some(src)) = (self.buf.get_mut(self.len..self.len + n), bytes.get(..n)) {
+            dst.copy_from_slice(src);
+            self.len += n;
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+
+    fn push_hex_u64(&mut self, val: u64) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.push_bytes(b"0x");
+        let mut out = [b'0'; 16];
+        let mut v = val;
+        let mut i = 16usize;
+        while i > 0 {
+            i -= 1;
+            let nib = (v & 0xF) as usize;
+            if let (Some(slot), Some(&ch)) = (out.get_mut(i), HEX.get(nib)) {
+                *slot = ch;
+            }
+            v >>= 4;
+        }
+        self.push_bytes(&out);
+    }
+
+    fn push_hex_u32(&mut self, val: u32) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.push_bytes(b"0x");
+        let mut out = [b'0'; 8];
+        let mut v = val;
+        let mut i = 8usize;
+        while i > 0 {
+            i -= 1;
+            let nib = (v & 0xF) as usize;
+            if let (Some(slot), Some(&ch)) = (out.get_mut(i), HEX.get(nib)) {
+                *slot = ch;
+            }
+            v >>= 4;
+        }
+        self.push_bytes(&out);
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or(&[])
+    }
+}
+
+#[cfg(windows)]
+mod win_crash_diag {
+    use core::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Once;
+
+    use super::CrashBuf;
+
+    const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+    const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *const ExceptionRecord,
+        exception_address: *const c_void,
+        number_parameters: u32,
+        exception_information: [usize; 15],
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C, align(16))]
+    #[allow(dead_code)]
+    struct Win64ContextPrefix {
+        p_home: [u64; 6],
+        context_flags: u32,
+        mx_csr: u32,
+        seg: [u16; 6],
+        eflags: u32,
+        dr: [u64; 6],
+        rax: u64,
+        rcx: u64,
+        rdx: u64,
+        rbx: u64,
+        rsp: u64,
+        rbp: u64,
+        rsi: u64,
+        rdi: u64,
+        r8_to_r15: [u64; 8],
+        rip: u64,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    type ContextPtr = *mut Win64ContextPrefix;
+    #[cfg(not(target_arch = "x86_64"))]
+    type ContextPtr = *mut c_void;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ExceptionPointers {
+        exception_record: *mut ExceptionRecord,
+        context_record: ContextPtr,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>,
+        ) -> *mut c_void;
+        fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleExA(
+            dw_flags: u32,
+            lp_module_name: *const u8,
+            ph_module: *mut *mut c_void,
+        ) -> i32;
+        fn GetModuleFileNameA(h_module: *mut c_void, lp_filename: *mut u8, n_size: u32) -> u32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    static INSTALL_ONCE: Once = Once::new();
+    static IN_VEH: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn append_module_info(out: &mut CrashBuf, label: &str, addr: usize) {
+        out.push_str(label);
+        if addr == 0 {
+            out.push_str("null");
+            out.push_bytes(b"\n");
+            return;
+        }
+        let mut hmod: *mut c_void = core::ptr::null_mut();
+        let flags =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        let ok = GetModuleHandleExA(flags, addr as *const u8, &mut hmod);
+        if ok == 0 || hmod.is_null() {
+            out.push_str("unknown addr=");
+            out.push_hex_u64(addr as u64);
+            out.push_bytes(b"\n");
+            return;
+        }
+        let base = hmod as usize;
+        let rva = addr.saturating_sub(base);
+        let mut path_buf = [0u8; 320];
+        let n = GetModuleFileNameA(hmod, path_buf.as_mut_ptr(), path_buf.len() as u32) as usize;
+        let valid_n = n.min(path_buf.len().saturating_sub(1));
+        if let Some(slice) = path_buf.get(..valid_n) {
+            out.push_bytes(slice);
+        }
+        out.push_str(" base=");
+        out.push_hex_u64(base as u64);
+        out.push_str(" rva=");
+        out.push_hex_u64(rva as u64);
+        out.push_bytes(b"\n");
+    }
+
+    unsafe extern "system" fn veh_handler(info: *mut ExceptionPointers) -> i32 {
+        if info.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let rec = (*info).exception_record;
+        if rec.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let code = (*rec).exception_code;
+        if code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_STACK_OVERFLOW {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if IN_VEH.swap(true, Ordering::SeqCst) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        let mut out = CrashBuf::new();
+        out.push_str("\n[PKTWATCH_WIN_CRASH_DIAG] tid=");
+        out.push_hex_u32(GetCurrentThreadId());
+        out.push_str(" code=");
+        out.push_hex_u32(code);
+        out.push_str(" flags=");
+        out.push_hex_u32((*rec).exception_flags);
+        let exc_addr = (*rec).exception_address as usize;
+        out.push_str(" exc_addr=");
+        out.push_hex_u64(exc_addr as u64);
+        out.push_bytes(b"\n");
+
+        let nparams = ((*rec).number_parameters as usize).min(3);
+        out.push_str("[PKTWATCH_WIN_CRASH_DIAG] info_n=");
+        out.push_hex_u32((*rec).number_parameters);
+        for idx in 0..3 {
+            let label = match idx {
+                0 => " info0=",
+                1 => " info1=",
+                _ => " info2=",
+            };
+            out.push_str(label);
+            if idx < nparams {
+                let val = (*rec).exception_information.get(idx).copied().unwrap_or(0);
+                out.push_hex_u64(val as u64);
+            } else {
+                out.push_str("-");
+            }
+        }
+        out.push_bytes(b"\n");
+
+        #[cfg(target_arch = "x86_64")]
+        let rip_val: usize = {
+            let ctx = (*info).context_record;
+            if !ctx.is_null() {
+                out.push_str("[PKTWATCH_WIN_CRASH_DIAG] rip=");
+                out.push_hex_u64((*ctx).rip);
+                out.push_str(" rsp=");
+                out.push_hex_u64((*ctx).rsp);
+                out.push_str(" rbp=");
+                out.push_hex_u64((*ctx).rbp);
+                out.push_bytes(b"\n");
+                usize::try_from((*ctx).rip).unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let rip_val: usize = 0;
+
+        append_module_info(&mut out, "[PKTWATCH_WIN_CRASH_DIAG] exc_module=", exc_addr);
+        if rip_val != 0 && rip_val != exc_addr {
+            append_module_info(&mut out, "[PKTWATCH_WIN_CRASH_DIAG] rip_module=", rip_val);
+        }
+
+        let h_err = GetStdHandle(STD_ERROR_HANDLE);
+        let invalid = (-1isize) as *mut c_void;
+        if !h_err.is_null() && h_err != invalid {
+            let bytes = out.as_bytes();
+            let mut written = 0u32;
+            let write_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            let _ = WriteFile(
+                h_err,
+                bytes.as_ptr(),
+                write_len,
+                &mut written,
+                core::ptr::null_mut(),
+            );
+        }
+
+        IN_VEH.store(false, Ordering::SeqCst);
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn ensure_installed() {
+        INSTALL_ONCE.call_once(|| {
+            if std::env::var("PKTWATCH_WIN_CRASH_DIAG").ok().as_deref() == Some("1") {
+                // SAFETY: `veh_handler` uses `system` ABI matching Windows VEH and chains with `EXCEPTION_CONTINUE_SEARCH`.
+                unsafe {
+                    let _ = AddVectoredExceptionHandler(1, Some(veh_handler));
+                }
+            }
+        });
+    }
+
+    #[cfg(target_env = "msvc")]
+    #[allow(dead_code)]
+    unsafe extern "C" fn crt_init() {
+        ensure_installed();
+    }
+
+    #[cfg(target_env = "msvc")]
+    #[used]
+    #[allow(dead_code)]
+    #[link_section = ".CRT$XCU"]
+    static WIN_CRASH_DIAG_INIT: unsafe extern "C" fn() = crt_init;
+}
+
+fn install_win_crash_diag() {
+    #[cfg(windows)]
+    win_crash_diag::ensure_installed();
+}
+
 #[test]
 fn ring_buffer_evicts_by_age_and_bytes() {
     // 1. Time eviction: 10s window
@@ -94,6 +396,7 @@ fn ring_buffer_evicts_by_age_and_bytes() {
 
 #[test]
 fn l2_l4_dissects_all_linktypes_and_never_panics_on_corrupt_frames() {
+    install_win_crash_diag();
     let src_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
     let dst_mac = [0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB];
     let src_v4 = Ipv4Addr::new(10, 0, 0, 2);
@@ -631,6 +934,7 @@ fn m2_ja4_grease_stripping_and_extension_permutation_invariance() {
 
 #[test]
 fn m2_hrr_pqc_downgrade_and_obsolete_draft_detection() {
+    install_win_crash_diag();
     let client_ip = Ipv4Addr::new(10, 10, 0, 7);
     let server_ip = Ipv4Addr::new(198, 51, 100, 20);
 
@@ -4504,4 +4808,21 @@ fn phase5_consolidated_inspector_dns_beacon_exclusions_l2_and_keepalive_pipeline
         assert!(html.contains("L2 ARP/MAC"));
     }
     web.stop();
+}
+
+#[test]
+fn win_crash_diag_stack_buffer_formats_hex_without_heap_alloc() {
+    install_win_crash_diag();
+    let mut buf = CrashBuf::new();
+    buf.push_str("code=");
+    buf.push_hex_u32(0xC000_0005);
+    buf.push_str(" rip=");
+    buf.push_hex_u64(0x0000_7FF7_1234_ABCD);
+    buf.push_bytes(b"\n");
+    assert_eq!(buf.as_bytes(), b"code=0xc0000005 rip=0x00007ff71234abcd\n");
+
+    // Ensure bounded fixed stack buffer never panics on >1024 bytes input
+    let big = [b'x'; 2048];
+    buf.push_bytes(&big);
+    assert_eq!(buf.as_bytes().len(), 1024);
 }

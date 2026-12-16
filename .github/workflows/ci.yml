@@ -37,7 +37,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: "v2-noinc-${{ runner.os }}"
+          prefix-key: "v3-noinc-${{ runner.os }}"
 
       - name: Install libpcap (Linux)
         if: runner.os == 'Linux'
@@ -72,6 +72,7 @@ jobs:
         shell: pwsh
         env:
           RUST_BACKTRACE: "full"
+          PKTWATCH_WIN_CRASH_DIAG: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           cargo test --lib
@@ -95,6 +96,19 @@ jobs:
           if ($libExit -ne 0 -or $binExit -ne 0 -or $intExit -ne 0) {
             Write-Host "::warning::Windows tests failed (lib=$libExit, bin=$binExit, pipeline_integration=$intExit)"
 
+            if ($libExit -ne 0) {
+              Write-Host "=== serial re-run: cargo test --lib ==="
+              cargo test --lib -- --test-threads=1 --nocapture
+            }
+            if ($binExit -ne 0) {
+              Write-Host "=== serial re-run: cargo test --bins ==="
+              cargo test --bins -- --test-threads=1 --nocapture
+            }
+            if ($intExit -ne 0) {
+              Write-Host "=== serial re-run: cargo test --test pipeline_integration ==="
+              cargo test --test pipeline_integration -- --test-threads=1 --nocapture
+            }
+
             $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
             if (-not $dumpbin) {
               $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -108,19 +122,25 @@ jobs:
               }
             }
 
+            function Show-PeDiagnostics($dumpbinPath, $exePath) {
+              Write-Host "=== dumpbin /dependents ($exePath) ==="
+              & $dumpbinPath /dependents $exePath
+              Write-Host "=== dumpbin /headers ($exePath) ==="
+              & $dumpbinPath /headers $exePath | Select-Object -First 80
+              Write-Host "=== dumpbin /imports ($exePath) ==="
+              $imports = & $dumpbinPath /imports $exePath
+              $matched = $imports | Select-String -Pattern 'delay load|Section contains|wpcap|Packet|delayimp|__delayLoad' -Context 2,15
+              if ($matched) {
+                $matched
+              } else {
+                $imports | Select-Object -First 80
+              }
+            }
+
             if ($dumpbin) {
-              if ($libExit -ne 0 -and $libExe) {
-                Write-Host "=== dumpbin /dependents ($libExe) ==="
-                & $dumpbin /dependents $libExe
-              }
-              if ($binExit -ne 0 -and $binExe) {
-                Write-Host "=== dumpbin /dependents ($binExe) ==="
-                & $dumpbin /dependents $binExe
-              }
-              if ($intExit -ne 0 -and $intExe) {
-                Write-Host "=== dumpbin /dependents ($intExe) ==="
-                & $dumpbin /dependents $intExe
-              }
+              if ($libExit -ne 0 -and $libExe) { Show-PeDiagnostics $dumpbin $libExe }
+              if ($binExit -ne 0 -and $binExe) { Show-PeDiagnostics $dumpbin $binExe }
+              if ($intExit -ne 0 -and $intExe) { Show-PeDiagnostics $dumpbin $intExe }
             } else {
               Write-Host "::warning::dumpbin.exe not found"
             }
@@ -132,40 +152,23 @@ jobs:
             )) {
               if (-not $cdb -and (Test-Path $cand)) { $cdb = $cand }
             }
-            if (-not $cdb) {
-              try {
-                Write-Host "::warning::cdb.exe not found; attempting best-effort Windows Desktop Debuggers install"
-                $winsdk = "$env:TEMP\winsdksetup.exe"
-                Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2120843" -OutFile $winsdk -UseBasicParsing -TimeoutSec 60
-                $proc = Start-Process -FilePath $winsdk -ArgumentList "/features", "OptionId.WindowsDesktopDebuggers", "/q", "/norestart" -Wait -PassThru
-                Write-Host "winsdksetup.exe exited with $($proc.ExitCode)"
-              } catch {
-                Write-Host "::warning::best-effort cdb.exe install failed: $_"
-              }
-              foreach ($cand in @(
-                'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe',
-                'C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe'
-              )) {
-                if (-not $cdb -and (Test-Path $cand)) { $cdb = $cand }
-              }
-            }
 
             if ($cdb) {
               $cdbCmd = "g; r; .ecxr; !analyze -v; kb 40; lm; q"
               if ($libExit -ne 0 -and $libExe) {
                 Write-Host "=== cdb trace: $libExe ==="
-                & $cdb -G -o -c $cdbCmd $libExe
+                & $cdb -G -o -c $cdbCmd $libExe --test-threads=1 --nocapture
               }
               if ($binExit -ne 0 -and $binExe) {
                 Write-Host "=== cdb trace: $binExe ==="
-                & $cdb -G -o -c $cdbCmd $binExe
+                & $cdb -G -o -c $cdbCmd $binExe --test-threads=1 --nocapture
               }
               if ($intExit -ne 0 -and $intExe) {
                 Write-Host "=== cdb trace: $intExe ==="
                 & $cdb -G -o -c $cdbCmd $intExe --test-threads=1 --nocapture
               }
             } else {
-              Write-Host "::warning::cdb.exe still unavailable after best-effort install"
+              Write-Host "cdb.exe not preinstalled; relying on VEH and dumpbin diagnostics"
             }
             exit 1
           }
